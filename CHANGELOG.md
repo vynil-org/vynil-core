@@ -3,6 +3,22 @@
 All notable changes to `vynil-core` are documented here. The crate is pre-1.0: minor versions
 may break the public API, and every breaking change is listed explicitly.
 
+## 0.10.1
+
+A fix release for the `feeds` feature.
+
+### Fixed
+
+- **Feature `feeds` with `feed-rs` 3.1**: 0.10.0 declared `feed-rs = "3.0"`, so a consumer whose
+  resolution picked `feed-rs` 3.1.0 could not compile the feature (`E0599`: `timestamp_millis` not found on
+  `jiff::zoned::ZonedDateTime`). From 3.1 the dates of an entry are `jiff` dates, not `chrono` ones; the
+  entry's `published` and `updated` are read through `.timestamp().as_millisecond()` on a reference.
+  The observable contract is unchanged: both stay `i64` milliseconds UTC.
+
+### Changed
+
+- The `feeds` feature now requires `feed-rs` 3.1 or later (`version = "3.1"`).
+
 ## 0.10.0
 
 The protocol-client release: fixture-driven module twins for the test doubles, three new

@@ -88,6 +88,12 @@ Must not:
 Depends on:
   feed-rs — @feed_rs::parser::parse sur les octets du corps (Atom, RSS 0.9x/1.0/2.0, JSON Feed) ;
     version à fixer à l'implémentation (dernière stable mesurée), ajoutée à ../Cargo.toml.
+    **Amendement 2026-12-06 (0.10.1)** : la dépendance exige `feed-rs` **3.1** au moins (`version = "3.1"`). Dès la 3.1 les dates
+    d'une entrée (`published`, `updated`) sont des dates `jiff` et non plus des `DateTime<Utc>` de `chrono` ; `feed-rs` ne
+    ré-exporte pas `jiff`, le code lit donc ces dates par leurs seules méthodes (`.timestamp().as_millisecond()` sur une
+    référence, la date n'étant pas `Copy`) sans nommer le type. Le contrat observable ne change pas : `published` et `updated`
+    restent des `i64` en millisecondes UTC. La 0.10.0 déclarait `feed-rs = "3.0"` : un consommateur dont la résolution
+    prenait la 3.1 ne compilait plus la feature `feeds` (`E0599`, `timestamp_millis` introuvable).
   ./http.rs — @crate::http::RestClient (GET brut, en-têtes conditionnels).
   ./rt.rs — @crate::rt::block_on.
   sha2, hex — guid dérivé (déjà dépendances).
@@ -144,6 +150,11 @@ Tasks:
     la page mocking.
   [x] Décision à confirmer à la relecture : dates en `i64` ms UTC plutôt qu'un type de date (le
     module `chrono` ne sait ni parser ni construire un instant passé, seulement `date_now`).
+  [x] Correctif 0.10.1 (2026-12-06, `feed-rs` 3.1 et dates `jiff`) : `../Cargo.toml` passe à `feed-rs = "3.1"` ; dans ./feeds.rs la
+    conversion de `published` et `updated` lit la date par `.timestamp().as_millisecond()` sur une référence. Test d'abord : avec la 3.1
+    résolue, la suite `feeds` ne compile plus (`E0599`, rouge) ; les scénarios existants sur `published` et `updated` (valeur en ms
+    UTC, entrée sans date) sont le garde de non-régression. Jumelle de ../vyvil-core.sdd (dépendance et version) et de ../CHANGELOG.md.
+    Scénario ajouté à la validation (fuseau non UTC et fraction de seconde, aucune fixture existante ne les couvrait). Validé 2026-12-06 (validator PASS, aucun écart bloquant : rouge constaté avant le correctif ; `--features feeds` 417 tests, `--all-features` 942, clippy `-D warnings` et `cargo hack --each-feature` verts, fmt nightly et `specdd lint` sans écart).
 
   [x] Client Rust async-first (lot E de ../vyvil-core.sdd, décision 2026-11-20 « Rust first ») : ajouter
     @crate::feeds::FeedClient, `Clone`, construit par `FeedClient::new()` (client HTTP par défaut) ou
@@ -262,6 +273,11 @@ Scenario: le modèle de client porte l'authentification et ne la divulgue pas
   Then la requête porte `Authorization: Bearer s3cr3t`
   And ni le `Debug` du `FeedClient`, ni aucun message d'erreur (flux invalide, 500, injoignable) ne
     contient `s3cr3t`
+
+Scenario: une date à fuseau non UTC et à fraction de seconde est rendue en millisecondes UTC (correctif 0.10.1)
+  Given un flux Atom dont une entrée porte `published` `2020-01-01T02:00:00.123+02:00` et `updated` `2020-01-01T00:30:00.456+01:00`
+  When le flux est lu (`feed_poll`)
+  Then `published` vaut le 2020-01-01 à 00:00:00 UTC plus 123 ms et `updated` le 2019-12-31 à 23:30:00 UTC plus 456 ms
 
 Done when:
   Chaque Scenario est un test vert, la batterie complète de ../tooling.sdd passe (portes `feeds` et
