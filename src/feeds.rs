@@ -412,8 +412,8 @@ fn normalize(bytes: &[u8], source: &str) -> crate::Result<Vec<FeedEntry>> {
             guid,
             url,
             title,
-            published: entry.published.map(|d| d.timestamp_millis()),
-            updated: entry.updated.map(|d| d.timestamp_millis()),
+            published: entry.published.as_ref().map(|d| d.timestamp().as_millisecond()),
+            updated: entry.updated.as_ref().map(|d| d.timestamp().as_millisecond()),
             content: entry
                 .content
                 .as_ref()
@@ -1085,6 +1085,38 @@ mod tests {
             "seule g3 est nouvelle, quelle que soit sa date"
         );
         assert_eq!(out.entries[0].published, Some(ms(2020, 1, 1)));
+    }
+
+    // Correctif 0.10.1 (`feed-rs` 3.1, dates `jiff`) : la valeur en ms UTC tient pour une date à fuseau
+    // non UTC et à fraction de seconde (les autres fixtures sont en UTC, à la seconde entière).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn scenario_date_a_fuseau_et_fraction_rendue_en_ms_utc() {
+        set_name();
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/f.xml");
+            then.status(200).body(
+                r#"<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>t</title>
+  <id>urn:f</id>
+  <updated>2020-01-01T00:30:00.456+01:00</updated>
+  <entry>
+    <id>g1</id>
+    <title>e</title>
+    <updated>2020-01-01T00:30:00.456+01:00</updated>
+    <published>2020-01-01T02:00:00.123+02:00</published>
+  </entry>
+</feed>"#,
+            );
+        });
+        let out = feed_poll(&url_on(&server, "f.xml"), &FeedCursor::default()).expect("lu");
+        // 02:00:00.123+02:00 = 2020-01-01T00:00:00.123Z ; 00:30:00.456+01:00 = 2019-12-31T23:30:00.456Z.
+        assert_eq!(out.entries[0].published, Some(ms(2020, 1, 1) + 123));
+        assert_eq!(
+            out.entries[0].updated,
+            Some(ms(2019, 12, 31) + 23 * 3_600_000 + 30 * 60_000 + 456)
+        );
     }
 
     // ══════════════════════════════════════════════════════════════════════

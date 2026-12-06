@@ -475,6 +475,12 @@ Tasks:
     (jumelles de ./src/lib.sdd et ./docs.sdd). Le tag n'est posé qu'APRÈS le merge et la CI verte, le workflow
     `publish.yml` vérifiant tag et manifest. Issues closes par ce lot, à compléter à la livraison :
     #47, #50, #51, #52, #53, #54, #56, #57 ; #55 reste ouverte ; #36 reste ouverte (voir ci-dessous).
+  [ ] Livrer `0.10.1` (correctif, 2026-12-06) : la feature `feeds` de la 0.10.0 ne compile pas quand la résolution prend `feed-rs`
+    3.1.0 (dates `jiff`, `E0599` sur `timestamp_millis`), alors que la dépendance déclarait `3.0` ; relevé en intégrant `feeds`
+    dans miryad-core. Bascule de `version` de ./Cargo.toml (0.10.0 → 0.10.1), `feed-rs = "3.1"` dans ./Cargo.toml, ./CHANGELOG.md —
+    `Fixed` : la feature `feeds` sous `feed-rs` 3.1 ; `Changed` : la dépendance exige `feed-rs` 3.1 au moins ; jumelle de
+    ./src/feeds.sdd (tâche « Correctif 0.10.1 »). Aucune API publique ne change. Le tag n'est posé qu'APRÈS le merge et la CI verte
+    (le workflow `publish.yml` vérifie tag et manifest) ; la publication est une décision du développeur principal.
   [x] Faire le point sur l'issue #36 (doublons de crates), restée ouverte alors que la tâche « Débarrasser le
     graphe des doublons propres à `vynil-core` » est cochée : ce lot l'a fermée en PARTIEL par décision
     (reste `getrandom` 0.2/0.3/0.4 et `syn`, d'origine amont). Poster le commentaire qui le dit, avec la
