@@ -3,6 +3,19 @@
 All notable changes to `vynil-core` are documented here. The crate is pre-1.0: minor versions
 may break the public API, and every breaking change is listed explicitly.
 
+## 0.10.2
+
+A security release: dependency floors raised past four RustSec advisories. No public API change.
+
+### Security
+
+- `kube` 4.2.1 or later (RUSTSEC-2026-0600: the `openssl-tls` connector, which `vynil-core` does not
+  enable but a consumer's feature unification could, trusted OpenSSL's default CA store in addition to
+  the cluster CA).
+- `url` 2.5.9 or later (RUSTSEC-2026-0592: stack overflow in `Url::origin()` on nested `blob:` URLs).
+- `serde_json` 1.0.157 or later (RUSTSEC-2026-0650: stack overflow when parsing untrusted input;
+  RUSTSEC-2026-0649: `RawValue` deserialized from a `Map` skipped JSON validation).
+
 ## 0.10.1
 
 A fix release for the `feeds` feature.

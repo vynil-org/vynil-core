@@ -124,7 +124,7 @@ Depends on:
     messages d'erreur ; dépendance non gated de ./Cargo.toml (`serde_yaml = "0.9"`, verrouillé
     `0.9.34+deprecated` dans ./Cargo.lock), présente dans toutes les combinaisons de features.
   serde_json — @serde_json::Value, cible unique de @crate::yaml::yaml_str_to_json ; dépendance
-    non gated (`serde_json = "1.0.150"`, verrouillé `1.0.151`).
+    non gated (`serde_json = "1.0.157"`, verrouillé `1.0.157`).
   serde — @serde::Serialize comme borne des deux helpers de sérialisation et
     @serde::Deserialize::deserialize pour les documents de `yaml_decode_multi` ; dépendance non
     gated, feature `derive`.
