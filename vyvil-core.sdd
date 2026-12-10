@@ -481,6 +481,13 @@ Tasks:
     `Fixed` : la feature `feeds` sous `feed-rs` 3.1 ; `Changed` : la dépendance exige `feed-rs` 3.1 au moins ; jumelle de
     ./src/feeds.sdd (tâche « Correctif 0.10.1 »). Aucune API publique ne change. Le tag n'est posé qu'APRÈS le merge et la CI verte
     (le workflow `publish.yml` vérifie tag et manifest) ; la publication est une décision du développeur principal.
+  [x] Livrer `0.10.2` (sécurité, 2026-12-10) : relever dans ./Cargo.toml les planchers que des advisories
+    RustSec rendent vulnérables — `kube` 4.2.0 → 4.2.1 (RUSTSEC-2026-0600), `url` 2.5.4 → 2.5.9
+    (RUSTSEC-2026-0592), `serde_json` 1.0.150 → 1.0.157 (RUSTSEC-2026-0649 et 0650) — et `version`
+    0.10.1 → 0.10.2 ; ./CHANGELOG.md, section `Security` ; la mention de version de `serde_json` dans
+    ./src/yaml.sdd (`Depends on`) suit. Le plancher compte autant que le lock : un
+    consommateur résout ses propres versions. Aucune API publique ne change ; la montée `kube` 5 en
+    est exclue (rupture d'API, lot à part). Tag et publication : décision du développeur principal.
   [x] Faire le point sur l'issue #36 (doublons de crates), restée ouverte alors que la tâche « Débarrasser le
     graphe des doublons propres à `vynil-core` » est cochée : ce lot l'a fermée en PARTIEL par décision
     (reste `getrandom` 0.2/0.3/0.4 et `syn`, d'origine amont). Poster le commentaire qui le dit, avec la
