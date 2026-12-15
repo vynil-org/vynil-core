@@ -120,6 +120,10 @@ prometheus = ["query_client"]
 # over the `query_client` kernel, same principle as `prometheus` and no shared code with it (the
 # two features stay independent). Implies `rhai` through the kernel; off `default`.
 loki = ["query_client"]
+# Read client for the vynil instances diagnostic API (src/diag.rs, issue #70). Principle: the
+# HOST provides the identity (the kube::Client it hands over), the script only queries — GET-only
+# over the aggregated API, bounded streaming reads, typed errors. Off `default`.
+diag = ["k8s", "rt", "rhai", "dep:http-body-util", "dep:secrecy"]
 # RSS/Atom feed reader (src/feeds.rs + its mock, issue vynil-org/vynil-core#56): stateless
 # `feed_read` and cursor-based `feed_poll` over feed-rs, fetched through `http::RestClient` and
 # bridged through `rt` (never tokio from a script). Implies `http`, `rt` and `rhai`; off `default`.
@@ -174,6 +178,15 @@ schemars = { version = "1.0", features = ["chrono04"], optional = true }
 kube = { version = "4.2.1", features = ["runtime", "client", "derive"], optional = true }
 k8s-openapi = { version = "0.28.0", features = ["latest", "schemars"], default-features = false, optional = true }
 futures = { version = "0.3", optional = true }
+# Body frames of the diagnostic client's streaming reads (src/diag.rs, issue #70): `kube::Client::send`
+# hands a body read frame by frame (`http_body_util::BodyExt::frame`), never collected whole. Already
+# in the graph via kube-client (same 0.1.x), declared here because it is a direct use.
+http-body-util = { version = "0.1", optional = true }
+# Type du champ `token` de `kube::config::AuthInfo` (`bearer_client`, src/diag.rs, issue #70) :
+# kube ne réexporte PAS `secrecy::SecretString`, la dépendance directe est donc nécessaire pour
+# construire un `AuthInfo`. Même version que celle déjà tirée dans le graphe par kube-client
+# (0.10.x), aucun crate nouveau.
+secrecy = { version = "0.10", optional = true }
 oci-client = { version = "0.18.0", default-features = false, features = ["rustls-tls"], optional = true }
 object_store = { version = "0.14", features = ["aws"], optional = true }
 # Byte buffers of the S3 client (`S3Store::get`); already in the graph via object_store and reqwest.
@@ -189,6 +202,12 @@ feed-rs = { version = "3.1", optional = true }
 wiremock = "0.6"
 tempfile = "3"
 tower-test = "0.4.0"
+# Provider TLS de processus pour les tests de `src/diag.rs` sous `--all-features` : plusieurs
+# providers crypto rustls sont compilés (ring via reqwest, aws-lc-rs via object_store/aws) et
+# `kube::Client::try_from` panique tant qu'aucun provider de processus n'est installé
+# (diag.sdd, `Handles` — contrainte de l'hôte, jamais de code de production). Même rustls que
+# le graphe déjà résolu (0.23, tiré par reqwest), feature `ring` uniquement.
+rustls = { version = "0.23", features = ["ring"] }
 # Capture des faits de `tracing::warn` contractés par les specs de src/ (vyvil-core.sdd, Must
 # @std::cargo::dev-dependencies) : `Subscriber` confiné au fil via un `Layer` de capture écrit
 # dans le module de tests. Rien que `registry` — pas `fmt` ni ses réglages gratuits.

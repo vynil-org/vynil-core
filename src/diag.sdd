@@ -1,0 +1,469 @@
+Spec: diag
+
+Purpose:
+  Contrat groupé de ./diag.rs et ./diag_mock.rs (règle source+mock d'un seul contrat,
+    ./.specdd/bootstrap.project.md ; issue vynil-org/vynil-core#70) : client de LECTURE de l'API de
+    diagnostic des instances vynil (apiserver agrégé `admin.vynil.solidite.fr/v1`, `GET` seul), sur le
+    patron de ./loki.sdd et ./prometheus.sdd : feature cargo, noyau Rust, module Rhai d'hôte, mock.
+    Aujourd'hui ce client existe en deux copies (`vynil-mcp/src/vynil/diag.rs`,
+    `kubectl-vynil/src/transport.rs::fetch_aggregation`) ; ce fichier les remplace.
+  Principe de conception : L'HÔTE FOURNIT L'IDENTITÉ, LE SCRIPT INTERROGE. Ici c'est l'identité qui varie
+    (compte de service pour un traitement autonome, jeton d'un utilisateur pour une requête
+    interactive), pas seulement l'URL. Le noyau est donc construit sur un @kube::Client FOURNI par l'hôte
+    et n'a aucun repli : sans client explicite, il ne se construit pas. Il ne touche jamais à
+    l'authentification : l'hôte garde toute la gestion native de kube (rotation du `token_file`, `exec`,
+    OIDC avec refresh). Un utilitaire distinct, optionnel, ne sert que le cas « jeton d'un utilisateur ».
+  Aucun code partagé avec ./query_client.sdd : celui-ci repose sur `http` (reqwest) ; ici le transport est
+    le @kube::Client (requête brute `client.send` : l'API agrégée n'est pas une CRD, un @kube::Api typé n'a
+    pas de sens). Même patron (plafond d'octets, lecture en flux, erreurs typées à codes stables,
+    `truncated`), pas le même noyau. Le groupe inclut le double @crate::diag_mock.
+
+Owns:
+  ./diag.rs
+  ./diag_mock.rs
+
+References:
+  ./loki.sdd, ./prometheus.sdd — patron du module d'hôte (enregistré par l'hôte sous le nom de son choix,
+    aucun accès du script à la config), de `truncated` et du mock. AUCUN code partagé.
+  ./query_client.sdd — conventions d'erreurs à codes stables et de `Debug` masqué ; non réutilisé.
+  ./k8s.sdd — la feature `k8s` fournit @kube ; ce module n'utilise PAS les providers globaux de
+    ./k8s.rs (le client est celui que l'hôte passe).
+  ./rt.sdd — @crate::rt::block_on : pont async → sync de la face Rhai.
+  ./lib.sdd — déclarant (gate `diag`) et variante @variant-Error::Diag (tâche jumelle).
+  ../vyvil-core.sdd — feature `diag` de ../Cargo.toml et catalogue des modules Rhai.
+  ./docs/rhai_helpers.md et ./docs/mocking.md — pages tenues par ../docs.sdd (tâche jumelle).
+  /home/coder/projets/vynil/vynil/server/src/server.sdd, dto.sdd, error.sdd, authz.sdd — contrat du
+    SERVEUR (routes, listes `kind` et `item`, DNS-1123, `DIAG-001` à `DIAG-007` et `DIAG-500`, en-tête
+    `X-Diag-Redactions`, types de contenu). Ce fichier est le consommateur, ce contrat fait foi.
+
+Must:
+  N'exister que sous la feature `diag` (`diag = ["k8s", "rt", "rhai", "dep:http-body-util",
+    "dep:secrecy"]`, hors `default` ; elle implique `k8s`, `rt` et `rhai`), avec
+    @cfg_attr docsrs, les deux modules publics. Le noyau Rust (@crate::diag::DiagClient et les types) ne
+    dépend d'aucun type Rhai dans sa signature ; seule la face script (@crate::diag::diag_module) en a besoin.
+  Construire @crate::diag::DiagClient par `DiagClient::new(client: @kube::Client, config: DiagConfig)` :
+    aucun constructeur sans client, aucun repli sur `Client::try_default` ni sur les providers de
+    ./k8s.rs. Le noyau ne lit, ne remplace ni n'ajoute JAMAIS d'identité (aucun en-tête
+    `Authorization`, aucune manipulation de @kube::Config) : il envoie la requête avec le client tel
+    quel.
+  Exposer `async fn get_item(&self, kind, namespace, name, item) -> crate::Result<DiagResponse>` : requête
+    `GET` brute par `client.send` sur le chemin
+    `/apis/admin.vynil.solidite.fr/v1/namespaces/{namespace}/{kind}/{name}/{item}`, sans corps. Le chemin
+    est construit à partir de valeurs DÉJÀ validées (liste fermée pour `kind` et `item`, DNS-1123 pour
+    `namespace` et `name`), jamais par interpolation libre ; aucun paramètre de requête.
+  Valider localement, AVANT toute requête réseau : `kind` ∈ {`tenantinstances`, `serviceinstances`,
+    `systeminstances`}, les formes courtes `tenant` / `service` / `system` étant acceptées et ramenées à la
+    forme plurielle ; `item` ∈ {`clusterinfo`, `vynilconfig`, `packages`, `popularitycontest`, `state`,
+    `children`, `agentlog`, `childlogs`, `operatorlog`} ; `namespace` et `name` conformes à la regex
+    DNS-1123 du serveur `^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$` (match ancré complet, la série de points
+    embarquée `a..b` passe comme chez le serveur, `..` nu et point en tête ou en queue sont refusés).
+    La comparaison est exacte, sensible à la casse, sans trim ni normalisation. Un refus est
+    @crate::diag::DiagError::InvalidInput, sans requête.
+  Rendre @crate::diag::DiagResponse : `body` (octets, bruts), `content_type` (énum
+    @crate::diag::ContentType : `Json` pour `application/json`, `Yaml` pour `application/yaml`, `Text` pour
+    `text/plain` ; le paramètre `charset` est toléré et ignoré ; tout autre type est
+    @crate::diag::DiagError::BadResponse), `redactions` (`Option<Redactions { distinct, occurrences }>`),
+    `truncated` (bool) et `data` (`Option<serde_json::Value>` : la vue structurée du corps, présente
+    pour les types `Json` et `Yaml` lus en entier — le YAML converti par @crate::yaml::yaml_str_to_json,
+    décision du développeur principal 2026-12-15, `vynilconfig` et `state` en ont besoin ; `None`
+    pour `Text`, et `None` si `truncated` est `true`, un document coupé n'étant pas une valeur).
+  Lire `redactions` dans l'en-tête `X-Diag-Redactions`, forme `distinct=N;occurrences=M` : `Some` seulement
+    si les DEUX clés sont présentes et sont des entiers décimaux ; sinon `None` (jamais d'erreur, jamais
+    une valeur partielle). Les trois items non caviardants (`clusterinfo`, `packages`, `popularitycontest`)
+    n'ont pas l'en-tête : `None`.
+  Tenir le volume pour BORNÉ et VISIBLE : `DiagConfig::max_bytes` est un plafond toujours actif (valeur par
+    défaut sûre, jamais « illimité » implicite ; l'hôte le relève ou le baisse), la réponse est lue en
+    flux par trames, jamais chargée entière avant inspection, et un dépassement rend `truncated: true`,
+    JAMAIS une troncature silencieuse. `body` ne dépasse jamais `max_bytes`, et la coupure tombe sur une
+    frontière de caractère UTF-8 pour le type `Text`.
+  Garder, pour les corps `Text` (`agentlog`, `childlogs`, `operatorlog`) en dépassement, la FIN du flux
+    par défaut (cas courant : les dernières lignes d'un log) ou le DÉBUT au choix de l'hôte
+    (`DiagConfig::keep`, énum @crate::diag::Keep `End` par défaut, `Start`). Pour `Json` et `Yaml`, le DÉBUT
+    est toujours gardé, quel que soit `keep` (la fin d'un document structuré n'a pas de sens). Garder la
+    fin impose de lire TOUT le flux, en mémoire bornée par `max_bytes` (tampon glissant) ; garder le début
+    arrête la lecture au plafond. Dans les deux cas le plafond ne dit rien au serveur : il borne ce que
+    le client conserve et, pour `Start`, ce qu'il consomme. Pour `End`, le débit lu n'est borné que par le délai
+    global (décision du développeur principal 2026-12-15 : acceptable, pas de second plafond).
+  Appliquer le délai `DiagConfig::timeout` (valeur par défaut sûre) par @tokio::time::timeout autour de
+    l'ENSEMBLE envoi + lecture du corps ; son dépassement est @crate::diag::DiagError::Timeout.
+  Séparer par le type les erreurs du serveur de diagnostic de celles d'avant le serveur, sans comparer de
+    chaîne (voir `Exposes`). Une réponse non 2xx dont le corps est un JSON `{code, message}` avec un
+    `code` de la liste `DIAG-001` à `DIAG-007` ou `DIAG-500` est une erreur du SERVEUR
+    (@crate::diag::DiagError::Server, code conservé, message du serveur conservé, statut HTTP
+    conservé). Toute autre réponse non 2xx est une erreur d'AVANT le serveur : `401` ou `403` →
+    @crate::diag::DiagError::Unauthorized ; `503`, ou `404` sans corps `{code, message}` reconnu (API
+    agrégée non enregistrée, décision 2026-12-15) → @crate::diag::DiagError::Unavailable ; tout autre
+    statut non 2xx sans corps `{code, message}` reconnu → @crate::diag::DiagError::BadResponse. Un
+    `{code, message}` dont le code est hors liste est aussi `BadResponse`. Le serveur répond lui aussi
+    `401` (`DIAG-006`) et `403` (`DIAG-001`) : c'est le CORPS, jamais le seul statut, qui les distingue
+    d'un refus du kube-apiserver.
+  Ne PAS contourner le retry du client reçu. Le @kube::Config d'un client porte `default_retry` (vrai
+    par défaut : kube rejoue 429, 503 et 504 avec un backoff exponentiel) : un `503` PERSISTANT d'un
+    client à retry actif n'atteint donc pas le noyau, il épuise `DiagConfig::timeout` et sort en
+    @crate::diag::DiagError::Timeout, jamais en `Unavailable`. Pour distinguer `Unavailable`, l'hôte pose
+    `default_retry = false` sur la @kube::Config de son client (décision du développeur principal,
+    2026-12-15) ; cette contrainte est documentée (tâche jumelle de ../docs.sdd).
+  Mapper EXPLICITEMENT les échecs du transport : un @kube::Error (connexion refusée, DNS, TLS, canal fermé)
+    est @crate::diag::DiagError::Unreachable portant un message FIXE ; le `Display` d'un @kube::Error n'est
+    JAMAIS repris dans un message, un log ni un `Debug`, car il peut embarquer l'URL. Pour les erreurs
+    d'avant le serveur qui relaient un message de l'apiserver (`Unauthorized`, `Unavailable`), seul le
+    champ `message` d'un objet `Status` Kubernetes est repris, borné à 512 caractères (relais assumé par le
+    développeur principal, 2026-12-15 : utile au diagnostic RBAC) ; un corps qui n'est pas un `Status`
+    n'est pas relayé.
+  N'exprimer AUCUN jeton ni URL à identifiants dans aucune sortie : valeurs `DiagResponse`, messages
+    @crate::diag::DiagError, `Debug` et `Display` de tous les types publics. Le `Debug` de
+    @crate::diag::DiagClient est écrit à la main : il montre la config et `client: <opaque>`, rien du
+    @kube::Client (dont la couche d'auth porte le jeton).
+  Offrir, pour le seul cas « jeton d'un utilisateur », l'utilitaire @crate::diag::bearer_client
+    `(base: &@kube::Config, token: &str) -> crate::Result<@kube::Client>` : clone la @kube::Config de
+    base, REMPLACE l'`auth_info` ENTIER par `AuthInfo { token: Some(token), ..Default::default() }`
+    (ce qui écarte `token_file`, `exec`, `auth_provider`, certificat client, username/password de la base),
+    VIDE `config.headers` (les en-têtes de chaque requête de la base peuvent porter une identité :
+    `Impersonate-User`, `X-Remote-User`, un `Authorization` posé à la main ; décision du développeur
+    principal, 2026-12-15 : vidés plutôt que filtrés, les noms d'en-têtes d'identité d'un front-proxy étant
+    configurables côté apiserver) et construit le client par `Client::try_from`. URL, CA, délais, proxy et compression de la base sont
+    conservés (un en-tête légitime posé par l'hôte dans la base est donc perdu pour ce client) ; `default_retry` est forcé à `false` sur la COPIE (jamais sur la base), pour que
+    `Unavailable` reste distinguable (voir plus haut). Un jeton vide est refusé (@crate::diag::DiagError::InvalidInput). Le coût de configuration
+    TLS est celui de la base et se paie à chaque appel ; le cache de clients par jeton est une
+    responsabilité de l'hôte, hors périmètre. L'utilitaire doit être appelé dans un runtime tokio.
+    L'en-tête `Authorization` par requête est INTERDIT comme alternative : la couche d'auth de kube
+    l'écrase (`headers.insert(AUTHORIZATION, ..)`), de sorte que l'identité de la base prévaudrait en
+    silence sur celle de l'utilisateur.
+  Exposer à la face script une fonction `get_item(kind, namespace, name, item)` par un module d'hôte et lui
+    seul (pas d'enregistreur global, motif de ./loki.sdd), rendant une map de même forme que
+    @crate::diag::DiagResponse : `{ body: string, content_type: string, redactions: map | (), truncated:
+    bool, data: any | () }`, où `body` est le corps lu en UTF-8 avec remplacement (`from_utf8_lossy`), `data` la vue structurée convertie en valeur de script pour
+    `Json` et `Yaml`,
+    `content_type` l'une des trois chaînes ci-dessus, `redactions` `#{ distinct, occurrences }` ou `()`.
+    Une erreur est un échec de script portant le `Display` de @crate::diag::DiagError (code inclus).
+  Servir le double @crate::diag_mock::diag_mock_module(fixtures) : mêmes nom (`get_item`), mêmes validations
+    locales (donc les mêmes refus sans fixture), même forme que le réel, sans réseau ni @tokio ; un
+    appel sans fixture correspondante rend `DIAG-002` (comme le serveur pour une instance absente) ; le
+    `kind` d'une fixture est normalisé comme celui du script (forme courte ou plurielle, 2026-12-15), de sorte
+    qu'un même script tourne sous les deux.
+
+Must not:
+  Lire, modifier, remplacer, cloner ou déduire l'authentification du @kube::Client reçu, hors
+    @crate::diag::bearer_client qui construit un client NEUF et ne touche à aucun client existant.
+  Offrir à la face script le moindre accès au client, à sa configuration, à un jeton ou à une URL (ni
+    getter, ni paramètre, ni variable) : le script ne passe que `kind`, `namespace`, `name`, `item`.
+  Écrire (`upsert`, `delete`, scan, réinstallation : ce sont des opérations sur les CRD), émettre une
+    méthode autre que `GET`, ou poser un en-tête fourni par l'appelant.
+  Utiliser les providers globaux de ./k8s.rs (`CLIENT`, `RAW_CLIENT`) ni faire un repli quand le client
+    manque.
+  Reprendre le `Display` d'un @kube::Error, ni l'URL de requête, dans un message ou un `Debug`.
+  Rendre un corps tronqué sans `truncated: true`, ou charger la réponse entière avant de l'inspecter.
+  Traiter du domaine : masquage supplémentaire, corrélation d'incident, politique d'accès, mise en cache de
+    clients, confiance du kube-apiserver envers l'issuer OIDC (prérequis d'infrastructure du déploiement).
+  Câbler quoi que ce soit dans @crate::engine::Script::new_bare : un module d'hôte est enregistré par
+    l'hôte, sous le nom qu'il choisit.
+  Partager du code avec ./query_client.rs, ./loki.rs ou ./prometheus.rs.
+
+Depends on:
+  ./k8s.rs — la feature `k8s` seulement (le crate @kube), aucun symbole de ./k8s.rs.
+  ./rt.rs — @crate::rt::block_on (face script).
+  @kube::Client, @kube::Config, @kube::config::AuthInfo, @kube::client::Body — transport brut.
+  tokio — `time::timeout`. http, http-body-util — trames du corps (dépendance optionnelle de `diag`, déclarée
+    dans ../Cargo.toml). secrecy — le @secrecy::SecretString du jeton de @kube::config::AuthInfo, que kube
+    ne réexporte pas (dépendance optionnelle de `diag`, même version que celle déjà résolue par kube-client).
+    serde_json — `data`. rustls — dev-dependency de test seulement (provider de processus sous
+    `--all-features`, jamais en code de production). serde_yaml via @crate::yaml::yaml_str_to_json —
+    `data` du YAML.
+
+Exposes:
+  @crate::diag::DiagConfig — `Clone`, `Debug` ; `max_bytes: usize` (défaut 1 MiB), `timeout: Duration`
+    (défaut 30 s, aligné sur @crate::query_client::QueryClientConfig), `keep: Keep` (défaut `End`) ;
+    `Default`.
+  @crate::diag::Keep — `End` / `Start`, `Debug`/`Clone`/`Copy`/`PartialEq`.
+  @crate::diag::DiagClient — `Clone`, `Debug` écrit à la main, sans jeton ; `new(client, config) -> Self`
+    (infaillible : aucune E/S) ;
+    `async fn get_item(&self, kind: &str, namespace: &str, name: &str, item: &str) ->
+    crate::Result<DiagResponse>`. Ne tourne pas sous runtime `current_thread` côté script
+    (erreur explicite de `rt::block_on`) ; le noyau async n'a pas cette contrainte.
+  @crate::diag::DiagResponse — `pub struct { body: Vec<u8>, content_type: ContentType, redactions:
+    Option<Redactions>, truncated: bool, data: Option<serde_json::Value> }` ; `Debug`, `Clone`.
+  @crate::diag::ContentType — `Json` / `Yaml` / `Text`, `as_str` rendant `"application/json"`,
+    `"application/yaml"`, `"text/plain"`.
+  @crate::diag::Redactions — `pub struct { distinct: usize, occurrences: usize }`.
+  @crate::diag::DiagError — énum typée, `Display` à codes stables, enveloppée dans @variant-Error::Diag :
+    ERREURS DU SERVEUR — `Server { code: ServerCode, status: u16, message: String }`, `Display`
+      `{code}: {message}` avec le code serveur littéral ; @crate::diag::ServerCode : `Denied` (`DIAG-001`),
+      `InstanceNotFound` (`DIAG-002`), `InvalidName` (`DIAG-003`), `UnknownKind` (`DIAG-004`),
+      `UnknownItem` (`DIAG-005`), `AuthRequired` (`DIAG-006`), `PackagesDisabled` (`DIAG-007`),
+      `Internal` (`DIAG-500`), avec `as_str` rendant ce littéral.
+    ERREURS D'AVANT LE SERVEUR, codes du client `DIAGC-001` à `DIAGC-006`, distincts par construction de
+      `DIAG-` : `InvalidInput(String)` (`DIAGC-001`, refus local) ; `Unauthorized { status, message }`
+      (`DIAGC-002`, `401`/`403` du kube-apiserver : jeton refusé ou pas de droit sur l'API agrégée) ;
+      `Unavailable { status, message }` (`DIAGC-003`, `503` ou `404` sans corps `DIAG-…` : API
+      agrégée indisponible ou non enregistrée) ;
+      `Unreachable` (`DIAGC-004`, source injoignable, message fixe) ; `Timeout` (`DIAGC-005`) ;
+      `BadResponse(String)` (`DIAGC-006`, statut, type de contenu ou corps inattendu).
+  @crate::diag::bearer_client — `pub fn(base: &kube::Config, token: &str) -> crate::Result<kube::Client>`,
+    décrit dans Must.
+  @crate::diag::diag_module — `#[must_use] pub fn(client: DiagClient) -> @rhai::Module`.
+  @crate::diag_mock::diag_mock_module — `pub fn(fixtures: Vec<DiagFixture>) -> @rhai::Module` ;
+    @crate::diag_mock::DiagFixture — `pub struct { kind, namespace, name, item: String, outcome:
+    Result<DiagResponse, DiagError> }`.
+
+Accepts:
+  `get_item(kind: string, namespace: string, name: string, item: string)`, quatre chaînes et rien d'autre.
+  `kind` en forme plurielle ou courte (`tenant`, `service`, `system`).
+
+Returns:
+  Rust : @crate::diag::DiagResponse. Script : la map `{ body, content_type, redactions, truncated, data }`
+  décrite dans Must.
+
+Raises:
+  @variant-Error::Diag portant @crate::diag::DiagError (`DIAG-001` à `DIAG-007`, `DIAG-500` du serveur ;
+    `DIAGC-001` à `DIAGC-006` du client). Côté script : @crate::RhaiRes en échec, le message est le
+    `Display` de l'erreur. Aucun message n'exprime le jeton, une URL ni le `Display` d'un @kube::Error.
+
+Handles:
+  Corps vide en 2xx : `body` vide, `truncated: false`, `data: None` (un document vide n'est pas une valeur).
+  Corps JSON ou YAML invalide malgré son type : `BadResponse`, jamais une panique.
+  `charset` ou paramètres sur `Content-Type` : ignorés. Type absent : `BadResponse`.
+  En-tête `X-Diag-Redactions` absent ou mal formé : `redactions: None`.
+  Plafond atteint pile sur la fin du flux : `truncated: false` (rien n'a été perdu).
+  Plafond inférieur à une seule trame : la coupure tombe dans la trame, au plus `max_bytes` octets
+    sont conservés.
+  Aucune altération hors troncature : tant que `truncated` vaut `false`, `body` est l'image exacte des
+    octets reçus, y compris un corps `Text` qui ne serait pas de l'UTF-8 valide ; l'alignement sur une
+    frontière de caractère ne s'applique qu'à une coupure.
+  Client à retry actif (`default_retry = true`) et `503` persistant : `Timeout`, pas `Unavailable` (voir Must).
+  Plusieurs providers rustls compilés (`--all-features`) : `kube::Client::try_from` panique tant qu'aucun
+    provider de processus n'est installé. Contrainte de l'HÔTE (ni le noyau ni @crate::diag::bearer_client
+    n'en installent), documentée par la tâche jumelle de ../docs.sdd.
+  Runtime tokio absent à la construction par @crate::diag::bearer_client : @variant-Error::Other au message
+    fixe, pas de panique. Échec de `Client::try_from` (configuration invalide) : même variante, message
+    FIXE, jamais le `Display` du @kube::Error (il peut embarquer l'URL).
+
+Tasks:
+  [x] Spec approuvée, puis tests depuis les `Scenario`, puis implémentation minimale du NOYAU de ./diag.rs :
+    @crate::diag::DiagConfig, @crate::diag::Keep, @crate::diag::DiagClient, @crate::diag::DiagResponse,
+    @crate::diag::ContentType, @crate::diag::Redactions, @crate::diag::DiagError et @crate::diag::ServerCode
+    (validation locale, chemin, lecture en flux bornée, délai, mapping des erreurs). Pas la face script ni
+    @crate::diag::bearer_client. Porte : `cargo test --no-default-features --features diag` (porte désignée,
+    jumelle de ../tooling.sdd). Clos (synthèse validator verte, 2026-12-15).
+  [x] @crate::diag::bearer_client seul : tests d'abord depuis les Scenario « deux jetons » et « identité de la
+    base », puis implémentation ; ajouter le test qui pose un `token_file` et un `exec` dans la base et
+    prouve qu'aucun n'atteint le serveur. Une session à part de la tâche précédente. Clos (synthèse validator verte, 2026-12-15,
+    après amendement : `config.headers` vidé sur la copie).
+  [x] Face script de ./diag.rs (@crate::diag::diag_module) et ./diag_mock.rs : tests d'abord depuis les
+    Scenario « module Rhai » et « même script sous le réel et le mock », puis implémentation. Clos (synthèse validator verte, 2026-12-15).
+  [x] Jumelle de ./lib.sdd : déclarer `diag` et `diag_mock` (gate `diag`, @cfg_attr docsrs) et ajouter
+    @variant-Error::Diag (`#[from]` @crate::diag::DiagError, gated `diag`, Display `{0}`, code porté par
+    le Display de DiagError) ; reprendre la table des features et la liste des codes d'erreur de `lib.rs`.
+  [x] Jumelle de ../vyvil-core.sdd : feature `diag` dans ../Cargo.toml (`diag = ["k8s", "rt", "rhai",
+    "dep:http-body-util", "dep:secrecy"]`, plus la dev-dependency `rustls` de test) et catalogue des modules Rhai.
+  [x] Jumelle de ../docs.sdd : documenter le module d'hôte `diag`, `bearer_client`, les deux familles de codes
+    d'erreur et le mock dans ./docs/rhai_helpers.md et ./docs/mocking.md, plus le README.
+  [x] Jumelle de ../tooling.sdd et de ../.github/workflows/workflows.sdd : ajouter aux batteries
+    `cargo test --no-default-features --features diag` et
+    `cargo clippy --no-default-features --features diag --all-targets -- -D warnings`, puis les inscrire
+    dans ../AGENTS.md et dans la définition de `validator`.
+
+Scenario: chaque item nominal
+  Given un faux apiserver servant, pour chacun des neuf items, la réponse du contrat du serveur
+  When `get_item` est appelé pour chacun
+  Then `content_type` vaut `Json` pour `clusterinfo`, `packages`, `popularitycontest` et `children`, `Yaml`
+    pour `vynilconfig` et `state`, `Text` pour `agentlog`, `childlogs` et `operatorlog`, et `redactions`
+    vaut `Some { distinct, occurrences }` pour les six items caviardants, `None` pour les trois autres
+
+Scenario: chemin et méthode
+  Given un faux apiserver qui enregistre la requête reçue
+  When `get_item("tenant", "ns1", "inst", "state")` est appelé
+  Then la requête est un `GET` sur
+    `/apis/admin.vynil.solidite.fr/v1/namespaces/ns1/tenantinstances/inst/state`, sans corps ni paramètre
+    de requête, et le noyau n'a posé aucun en-tête `Authorization` lui-même
+
+Scenario: formes courtes de kind
+  When `get_item` reçoit `tenant`, `service`, `system`
+  Then les chemins portent `tenantinstances`, `serviceinstances`, `systeminstances`
+
+Scenario: refus locaux, aucune requête
+  Given un faux apiserver qui compte les requêtes
+  When `kind` vaut `pods`, ou `item` vaut `secrets`, ou `namespace` vaut `Bad_NS`, `-a`, `a-`, `..` ou la
+    chaîne vide, ou `name` vaut `Bad Name` ou `a/b`
+  Then l'erreur est `InvalidInput` (`DIAGC-001`) et le compteur de requêtes reste à zéro
+  Given `namespace` vaut `a..b`
+  Then la requête part (même verdict que le serveur)
+
+Scenario: valeurs sensibles à la casse et sans normalisation
+  When `kind` vaut `Tenant`, ou `item` vaut `State`, ou le namespace est entouré d'espaces
+  Then l'erreur est `InvalidInput`, sans requête
+
+Scenario: redactions lues de l'en-tête
+  Given `X-Diag-Redactions: distinct=3;occurrences=17`
+  Then `redactions` vaut `Some { distinct: 3, occurrences: 17 }`
+  Given un en-tête `distinct=3` seul, ou `distinct=a;occurrences=1`, ou absent
+  Then `redactions` vaut `None` et aucune erreur n'est levée
+
+Scenario: vue structurée du JSON et du YAML
+  Given un corps `application/json` complet
+  Then `data` vaut `Some(valeur)` égale au JSON du corps, et `body` porte les octets bruts
+  Given un corps `application/yaml` complet
+  Then `data` vaut `Some(valeur)` égale à la conversion JSON du YAML
+  Given un corps `text/plain`
+  Then `data` vaut `None`
+  Given un corps `application/json` ou `application/yaml` invalide
+  Then l'erreur est `BadResponse` (`DIAGC-006`)
+
+Scenario: corps vide en 2xx
+  Given une réponse `200` `text/plain` au corps vide
+  Then `body` est vide, `truncated` vaut `false` et `data` vaut `None`
+
+Scenario: type de contenu tolérant et strict
+  Given `application/json; charset=utf-8`
+  Then `content_type` vaut `Json`
+  Given `text/html` ou un type absent
+  Then l'erreur est `BadResponse`
+
+Scenario: erreurs du serveur de diagnostic, code conservé
+  Given un faux apiserver répondant `403` `{code:"DIAG-001",message:"…"}`, puis `404` `DIAG-002`, puis `404`
+    `DIAG-007` pour `packages`, puis `401` `DIAG-006`, puis `500` `DIAG-500`
+  Then chaque erreur est `Server` avec son `ServerCode`, son statut et le message du serveur, et son
+    `Display` commence par le code littéral (`DIAG-001: …`)
+
+Scenario: refus du kube-apiserver distingué de celui du serveur
+  Given un `403` dont le corps est un `Status` Kubernetes (`kind: Status`, pas de champ `code` `DIAG-…`)
+  Then l'erreur est `Unauthorized` (`DIAGC-002`), pas `Server`, et son message est le `message` du `Status`
+    borné à 512 caractères
+  Given un `401` sans corps
+  Then l'erreur est `Unauthorized` avec un message vide
+  Given un `403` serveur `{code:"DIAG-001"}`
+  Then l'erreur est `Server { Denied }`, pas `Unauthorized`
+
+Scenario: API agrégée indisponible
+  Given un client à `default_retry = false` et un `503` d'apiserver, ou un `404` dont le corps n'est pas `{code:"DIAG-…"}`
+  Then l'erreur est `Unavailable` (`DIAGC-003`)
+  Given un `404` `{code:"DIAG-002"}`
+  Then l'erreur est `Server { InstanceNotFound }`, pas `Unavailable`
+
+Scenario: retry actif, 503 persistant
+  Given un client à `default_retry = true` (défaut de kube), un `timeout` court et un `503` permanent
+  Then l'erreur est `Timeout` (`DIAGC-005`) : le noyau ne contourne pas le retry du client reçu
+
+Scenario: corps non tronqué intact
+  Given un corps `text/plain` plus petit que `max_bytes` qui commence par un octet de continuation UTF-8
+    (`0x80`) ou finit par une séquence incomplète (`0xC3`), avec `keep = End` puis `keep = Start`
+  Then `truncated` vaut `false` et `body` égale les octets reçus, sans altération
+
+Scenario: statut ou code inattendu
+  Given un `500` sans corps, un `502` `text/html`, ou un `{code:"DIAG-042"}`
+  Then l'erreur est `BadResponse` (`DIAGC-006`), jamais une panique
+
+Scenario: source injoignable sans fuite d'URL
+  Given un client dont le serveur refuse la connexion, avec une URL `https://user:pass@host.invalid:6443`
+  Then l'erreur est `Unreachable` (`DIAGC-004`) et son `Display` et son `Debug` ne contiennent ni
+    `user`, ni `pass`, ni `host.invalid`, ni le `Display` du @kube::Error
+
+Scenario: délai dépassé
+  Given un faux apiserver qui retarde sa réponse au-delà de `timeout`, puis un autre qui stoppe le corps en
+    plein flux
+  Then l'erreur est `Timeout` (`DIAGC-005`) dans les deux cas
+
+Scenario: dépassement du plafond sur un log, fin conservée
+  Given un `text/plain` de 100 000 octets et `max_bytes = 1_000`, `keep = End`
+  Then `truncated` vaut `true`, `body` fait au plus 1 000 octets et égale les derniers octets du flux, la
+    mémoire reste bornée, et la coupure tombe sur une frontière UTF-8
+
+Scenario: dépassement du plafond sur un log, début conservé
+  Given le même corps et `keep = Start`
+  Then `truncated` vaut `true`, `body` égale les premiers octets, et la lecture s'est arrêtée au plafond
+
+Scenario: dépassement sur un JSON ou un YAML
+  Given un `application/json` ou `application/yaml` plus gros que `max_bytes`, `keep = End`
+  Then `truncated` vaut `true`, `body` est le DÉBUT du flux, et `data` vaut `None`
+
+Scenario: plafond pile atteint
+  Given un corps de exactement `max_bytes` octets
+  Then `truncated` vaut `false` et le corps est entier
+
+Scenario: jeton absent de toute sortie
+  Given un client construit par `bearer_client` avec le jeton `SECRET-TOKEN-123`
+  When on formate en `Debug` le `DiagClient`, sa `DiagConfig`, une `DiagResponse` et chaque variante de
+    `DiagError` obtenue (`Unauthorized`, `Unreachable`, `Timeout`, `Server`), et on lit les messages
+    d'erreur
+  Then aucune sortie ne contient `SECRET-TOKEN-123`
+
+Scenario: deux clients, deux jetons, une base
+  Given une `kube::Config` de base pointant un faux apiserver, et deux clients construits par
+    `bearer_client(base, "tok-A")` et `bearer_client(base, "tok-B")`
+  When chacun appelle `get_item`
+  Then le serveur voit `Authorization: Bearer tok-A` puis `Bearer tok-B`, jamais l'inverse ni les deux, y
+    compris sous appels entrelacés, et la base n'a pas été modifiée
+
+Scenario: aucune identité de la base ne subsiste
+  Given une base dont `auth_info` porte un `token`, un `token_file`, un `exec`, un certificat client et un
+    username/password
+  When `bearer_client(base, "tok-U")` est construit et appelé
+  Then le serveur ne reçoit que `Authorization: Bearer tok-U` (ni basic, ni autre jeton, ni certificat client)
+
+Scenario: les en-têtes d'identité de la base sont vidés
+  Given une base dont `headers` porte `Impersonate-User: admin`, `X-Remote-User: root` et un
+    `Authorization: Bearer base-secret` posé à la main
+  When `bearer_client(base, "tok-U")` est construit et appelé
+  Then le serveur reçoit `Authorization: Bearer tok-U` et AUCUN des trois en-têtes de la base, et la base
+    garde ses `headers` intacts
+
+Scenario: bearer_client coupe le retry sur sa copie
+  Given une base à `default_retry = true`
+  When `bearer_client(base, "tok")` est construit et appelé face à un `503` permanent
+  Then l'erreur est `Unavailable` (`DIAGC-003`) et la base garde `default_retry = true`
+
+Scenario: jeton vide refusé
+  When `bearer_client(base, "")` est appelé
+  Then l'erreur est `InvalidInput`, aucun client n'est construit
+
+Scenario: le noyau n'ajoute aucune identité
+  Given un `DiagClient` construit sur un client de test sans auth
+  Then la requête reçue par le faux serveur ne porte aucun en-tête `Authorization`
+
+Scenario: module Rhai, forme de la map
+  Given `diag_module(client)` enregistré sous le nom `diag`
+  When le script appelle `diag::get_item("tenant", "ns1", "inst", "state")`
+  Then il reçoit `#{ body, content_type: "application/yaml", redactions: #{ distinct, occurrences },
+    truncated: false, data: #{…} }` (la map YAML convertie), et pour `clusterinfo` `data` est la map JSON et
+    `redactions` vaut `()`
+
+Scenario: module Rhai, erreur de script avec code
+  When le script appelle `get_item` avec un `kind` inconnu, puis face à un `DIAG-002` du serveur
+  Then l'appel échoue par un échec de script dont le message contient `DIAGC-001`, puis `DIAG-002`
+
+Scenario: le script n'a aucun accès au client ni à la config
+  Given `diag_module(client)` enregistré
+  Then le module n'expose que `get_item`, aucune fonction ne rend le client, un jeton, une URL, la
+    `DiagConfig` ou la `kube::Config`, et `get_item` n'accepte pas d'argument d'en-tête ni de chemin
+    (Rhai n'énumère pas publiquement les fonctions d'un `Module` sans la feature `metadata` : le
+    dénombrement « exactement une fonction » s'exécute sous `metadata`, donc sous `--all-features` ; sans
+    elle, le test refuse les noms `client`, `config`, `token`, `url` et un cinquième argument.)
+
+Scenario: même script sous le vrai module et sous le mock
+  Given un script `diag::get_item("tenant", "ns1", "inst", "agentlog")`
+  When il tourne sous `diag_module` (faux apiserver) puis sous `diag_mock_module` (fixture équivalente)
+  Then il s'exécute sans modification et rend la même forme ; la parité porte aussi sur un item `Json` et un item
+    `Yaml` (`data` : map convertie, `redactions` : `#{…}` ou `()`) et sur un corps vide (`body: ""`, `data: ()`)
+
+Scenario: fixture du mock en forme courte ou plurielle
+  Given une fixture `kind: "tenant"` et une autre `kind: "serviceinstances"`
+  When le script appelle `get_item("tenant", …)` puis `get_item("service", …)`
+  Then les deux fixtures sont servies : le `kind` de la fixture est normalisé comme celui du script (formes
+    courtes et plurielles acceptées des deux côtés), et la comparaison des quatre champs est ensuite exacte
+
+Scenario: le mock refuse comme le réel
+  When le script appelle le mock avec un `kind` inconnu, un namespace invalide, ou une instance sans
+    fixture
+  Then les échecs sont `DIAGC-001`, `DIAGC-001`, puis `DIAG-002`, sans fixture consultée pour les deux premiers
+
+Scenario: sans la feature diag, rien n'existe
+  Given une compilation sans `diag`
+  Then ni @crate::diag ni @crate::diag_mock n'existent
+
+Scenario: fonctions documentées sous metadata (diag)
+  Given la feature `metadata` active
+  Then `get_item` porte commentaire `///`, noms de paramètres et type de retour
+
+Done when:
+  Chaque Scenario est un test vert, la batterie de ../tooling.sdd passe (porte `diag` et
+    `--all-features`, plus `cargo hack --each-feature`), et les tâches jumelles sont cochées dans le même
+    commit.

@@ -57,6 +57,7 @@ cargo test --no-default-features --features rt
 cargo test --no-default-features --features feeds
 cargo test --no-default-features --features prometheus
 cargo test --no-default-features --features loki
+cargo test --no-default-features --features diag
 cargo clippy --all-targets -- -D warnings
 cargo clippy --no-default-features --features k8s --all-targets -- -D warnings
 cargo clippy --no-default-features --features oci --all-targets -- -D warnings
@@ -73,6 +74,7 @@ cargo clippy --no-default-features --features rt --all-targets -- -D warnings
 cargo clippy --no-default-features --features feeds --all-targets -- -D warnings
 cargo clippy --no-default-features --features prometheus --all-targets -- -D warnings
 cargo clippy --no-default-features --features loki --all-targets -- -D warnings
+cargo clippy --no-default-features --features diag --all-targets -- -D warnings
 cargo clippy --all-features --all-targets -- -D warnings
 cargo hack check --each-feature --no-dev-deps
 cargo hack clippy --each-feature --no-dev-deps -- -D warnings

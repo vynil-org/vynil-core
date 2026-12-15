@@ -59,6 +59,7 @@ En production : aucun
 | `spec-dd` (primary) | Rédige les specs avec Sébastien, orchestre les sous-agents, ne code jamais directement |
 | `spec-reverse` | Reverse-engineering : rédige la spec la plus complète possible d'un fichier source existant, sans jamais toucher le code |
 | `implementer` | Réalise une spec précise : tests d'abord depuis les `Scenario`, puis implémentation minimale |
+| `implementer-primary` | Variante primaire de `implementer`, lançable par `opencode run --agent` ; ne commite pas, ne touche pas aux `.sdd` |
 | `validator` | Vérifie implémentation ↔ spec + batterie tests/clippy/fmt, remonte une synthèse si ce n'est pas bon |
 
 ## Commandes
@@ -85,6 +86,7 @@ cargo test --no-default-features --features rt                 # pont public `rt
 cargo test --no-default-features --features feeds              # verrous du module `feeds` sous sa seule feature (graphe http+rt+rhai impliqué)
 cargo test --no-default-features --features prometheus         # verrous `prometheus` + noyau `query_client` (pas de porte propre : cargo hack --each-feature)
 cargo test --no-default-features --features loki               # verrous `loki` + noyau `query_client`, idem
+cargo test --no-default-features --features diag               # verrous `diag` + noyau/mock/`bearer_client`, graphe k8s+rt+rhai impliqué
 cargo clippy --all-targets -- -D warnings              # harnais default, code de test inclus (zéro warning toléré)
 cargo clippy --no-default-features --features k8s --all-targets -- -D warnings
 cargo clippy --no-default-features --features oci --all-targets -- -D warnings
@@ -101,6 +103,7 @@ cargo clippy --no-default-features --features rt --all-targets -- -D warnings
 cargo clippy --no-default-features --features feeds --all-targets -- -D warnings
 cargo clippy --no-default-features --features prometheus --all-targets -- -D warnings
 cargo clippy --no-default-features --features loki --all-targets -- -D warnings
+cargo clippy --no-default-features --features diag --all-targets -- -D warnings
 cargo clippy --all-features --all-targets -- -D warnings
 cargo hack check --each-feature --no-dev-deps             # matrice chaque feature isolée
 cargo hack clippy --each-feature --no-dev-deps -- -D warnings
@@ -119,7 +122,7 @@ compilent et lintent chaque feature isolée (y compris `fs`, `shell`, `password`
 `http`, `hbs-scripting`…), là où la liste explicite ci-dessus ne nomme que des combinaisons à
 verrou désigné — toute feature qu'aucun verrou nommé ne désigne n'est jouée que par elle.
 Elles **ne remplacent pas** les combinaisons explicites qui portent un sens (`k8s,oci,s3`,
-`--all-features`, `crypto`, `rhai`, `hbs,crypto`, `rhai,shell`, `rhai,fs`, `rhai,password`, `rhai,quantity`, `feeds`, `prometheus`, `loki`), qui restent en plus (voir `tooling.sdd`) :
+`--all-features`, `crypto`, `rhai`, `hbs,crypto`, `rhai,shell`, `rhai,fs`, `rhai,password`, `rhai,quantity`, `feeds`, `prometheus`, `loki`, `diag`), qui restent en plus (voir `tooling.sdd`) :
 une porte qui n'existe que parce qu'un verrou précis n'y tourne pas se nomme dans la liste, elle
 ne se déduit pas de `--each-feature` qui ne fait que compiler.
 

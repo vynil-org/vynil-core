@@ -28,10 +28,11 @@ for the always-on modules, so a consumer granting a script only part of them com
 registrars onto a plain `rhai::Engine::new` instead. Every registrar also has a `X_module()` twin
 registrable through `Engine::register_static_module` under a namespace of your choosing, and under
 the optional `metadata` feature each registered function carries its
-comment and parameter names for introspection. The `prometheus` and `loki` connectors invert the
-wiring: **the host configures, the script queries** — the host builds a configured `QueryClient`
-and registers a module under a name of its choice, and the script never passes (or can reach) a
-URL, tenant or token. `cancel::CancelToken` + `cancel::scope` make the
+comment and parameter names for introspection. The `prometheus`, `loki` and `diag` connectors invert the
+wiring: **the host configures, the script queries** (and for `diag`, **the host provides the
+identity, the script queries** — it hands over its `kube::Client`) — the host builds a configured
+client and registers a module under a name of its choice, and the script never passes (or can
+reach) a URL, tenant or token. `cancel::CancelToken` + `cancel::scope` make the
 crate's blocking native calls (`sleep`, network waits) interruptable per thread, completing
 `rhai::Engine::on_progress`. See [docs/rhai_helpers.md](docs/rhai_helpers.md).
 
@@ -56,6 +57,7 @@ crate's blocking native calls (`sleep`, network waits) interruptable per thread,
 | `feeds` | off | RSS/Atom feed reader — stateless `feed_read` and cursor-based `feed_poll`, plus their mock. Implies `http`, `rt` and `rhai` | `feed-rs` |
 | `prometheus` | off | Read connector for Prometheus-compatible APIs (Prometheus, Mimir, Thanos, VictoriaMetrics): a host module — the host configures the client, the script only queries. Implies `rhai` through the internal `query_client` kernel | — |
 | `loki` | off | Read connector for Loki: same host-module principle as `prometheus`, no shared code with it (the two features stay independent). Implies `rhai` through the internal `query_client` kernel | — |
+| `diag` | off | Read client for the vynil instances diagnostic API (aggregated API server, `GET` only): a host module — **the host provides the identity, the script queries** — plus its mock. Implies `k8s`, `rt` and `rhai` | `http-body-util`, `secrecy` |
 
 `query_client` is a cargo feature that exists in `Cargo.toml` but is **internal**: it is the shared
 read kernel (host-configured client, bounded streaming reads, typed errors) that `prometheus` and
@@ -103,11 +105,12 @@ let output = hbs.render(template_str, &data)?;
 ## Rust API (async-first)
 
 The protocol clients are also usable from Rust, without going through Rhai. Each one is async.
-For `feeds`, `prometheus` and `loki`, the Rhai face is a synchronous projection of the same
+For `feeds`, `prometheus`, `loki` and `diag`, the Rhai face is a synchronous projection of the same
 client; the `s3` Rhai helpers are separate and only read (see `docs/rhai_helpers.md`):
 
 - `feeds::FeedClient` (feature `feeds`): `read`, `poll`;
 - `prometheus::PrometheusClient` and `loki::LokiClient` (features `prometheus`, `loki`);
+- `diag::DiagClient`, built on the host's own `kube::Client` (feature `diag`): `get_item`;
 - `s3::S3Store`, built from `s3::S3Config` (feature `s3`);
 - `http::RestClient::http_get_async` (feature `http`).
 

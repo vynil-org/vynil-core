@@ -113,7 +113,7 @@ Must:
     sans `rhai`…) soit compilé seul par au moins une commande et que l'invariant d'isolabilité
     de `hbs` (racine `vyvil-core.sdd`) soit vérifié. Les combinaisons explicites qui portent un
     sens (`k8s,oci,s3`, `--all-features`, `crypto`, `rhai`, `hbs,crypto`, `rhai,shell`,
-    `rhai,fs`, `rhai,password`, `feeds`, `prometheus`, `loki`) restent
+    `rhai,fs`, `rhai,password`, `feeds`, `prometheus`, `loki`, `diag`) restent
     en plus.
 
 Must not:
@@ -306,6 +306,14 @@ Tasks:
     « Reprendre la batterie pour les trois portes neuves » de ./vyvil-core.sdd, de la tâche de
     ./.github/workflows/workflows.sdd et des portes désignées de ./src/feeds.sdd, ./src/prometheus.sdd,
     ./src/loki.sdd, cochée dans le même commit.
+  [x] Ajouter la porte `--no-default-features --features diag` à la batterie (test et clippy `--all-targets -- -D
+    warnings`) : elle joue les verrous de ./src/diag.sdd sous sa seule feature (le graphe `k8s`+`rt`+`rhai`
+    qu'elle implique, sans `default`) ; elle s'ajoute aux combinaisons explicites (non déductible de
+    `--each-feature`, qui ne joue aucun test). Lockstep des quatre emplacements : ce fichier, ./AGENTS.md
+    (liste de commandes et phrase des combinaisons explicites), l'agent `validator`
+    (./.opencode/agents/validator.md) et ./.github/workflows/test.yml. Jumelle de « Reprendre la batterie
+    pour la porte neuve `diag` » de ./vyvil-core.sdd, de la tâche de ./.github/workflows/workflows.sdd et
+    de la porte désignée de ./src/diag.sdd, cochée dans le même commit.
 
 Done when:
   `cargo clippy --all-targets -- -D warnings` et `cargo clippy --all-features --all-targets

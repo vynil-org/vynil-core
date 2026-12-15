@@ -25,7 +25,7 @@ References:
   ./chrono.sdd, ./hashes.sdd, ./password.sdd, ./yaml.sdd, ./key.sdd, ./glob.sdd, ./http.sdd
     (avec son mock ./http_mock.sdd via ./http.sdd), ./oci.sdd, ./s3.sdd, ./shell.sdd,
     ./feeds.sdd (avec son mock ./feeds_mock.sdd via ./feeds.sdd), ./query_client.sdd,
-    ./prometheus.sdd et ./loki.sdd (avec leurs mocks via leurs specs) — tous
+    ./prometheus.sdd, ./loki.sdd et ./diag.sdd (avec leurs mocks via leurs specs) — tous
     déclarés ici ;
   ../Cargo.toml — la table `default` (http/crypto/rhai/hbs/hbs-scripting) ; toutes les
     features du manifest, chacune énumérée dans la table de doc des features de ./lib.rs avec
@@ -37,7 +37,7 @@ Must:
     texte vient des attributs `#[error(...)]`, et @core::error::Error::source est alimenté
     par les seuls `#[from]`/`#[source]`. L'enum compile et reste stable à
     `--no-default-features`.
-  33 variantes (tuple, sauf les unités), champs publics accessibles par déstructuration : 16 non gated, 17
+  34 variantes (tuple, sauf les unités), champs publics accessibles par déstructuration : 16 non gated, 18
     gated chacune avec `#[cfg(feature = ...)]` + `#[cfg_attr(docsrs, doc(cfg(...)))]`.
   Display exacts, contrats caractère par caractère — variantes NON gated (compilées même
     sans aucune feature) :
@@ -93,6 +93,10 @@ Must:
     `s3` → @variant-Error::S3 — `#[from]` @crate::s3::S3Error — `{0}`, dont le Display porte un code stable :
       `S3-001 object not found: {key}`, `S3-002 object already exists: {key}`, `S3-003 precondition failed:
       {key}`, `S3-004 S3 backend error: {0}` (seul le code est contractuel, le texte suit).
+    `diag` → @variant-Error::Diag — `#[from]` @crate::diag::DiagError — `{0}`, dont le Display porte un code
+      stable de deux familles : `DIAG-001` à `DIAG-007` et `DIAG-500` (erreurs du serveur de diagnostic, code
+      conservé) et `DIAGC-001` à `DIAGC-006` (erreurs du client, avant le serveur) ; le Display n'embarque
+      jamais de jeton ni d'URL (voir ./diag.sdd).
   Deux textes embarquent un code brut sans constante : `KEY-ALGO-001` (non gated) et
     `KEY-OPENSSL-001` (crypto) — gelés dans le Display : ce sont des identifiants stables
     faits pour être recherchés par les consommateurs, contrat d'API dit dans la rustdoc de
@@ -143,7 +147,8 @@ Must:
     Modules des clients de protocole, publics, chacun avec sa clause `doc(cfg)` : @crate::feeds et
     @crate::feeds_mock (`feeds`) ; @crate::query_client (`query_client`, feature interne) ;
     @crate::prometheus et @crate::prometheus_mock (`prometheus`) ; @crate::loki et @crate::loki_mock
-    (`loki`). Les `*_mock` de ces features sont publics hors `cfg(test)` comme les trois autres.
+    (`loki`) ; @crate::diag et @crate::diag_mock (`diag`, issue #70, client de lecture de l'API de diagnostic
+    des instances vynil). Les `*_mock` de ces features sont publics hors `cfg(test)` comme les trois autres.
   Les trois modules `*_mock` sont PUBLICS hors `cfg(test)` : façade livrée volontairement aux
     tests des consommateurs (vynil s'appuie sur `oci_mock` et `k8s_mock`) — décision actée ;
     les isoler derrière une feature serait un autre contrat.
@@ -213,7 +218,7 @@ Depends on:
     @fn-error_chain.
 
 Exposes:
-  API racine sous features par défaut : @variant-Error (33 variantes, dont 16 sans gate),
+  API racine sous features par défaut : @variant-Error (34 variantes, dont 16 sans gate),
     @type-Result, @type-RhaiRes (rhai), @fn-error_chain, @fn-rhai_err, @fn-rhai_err_str
     (rhai), @fn-client_name_is_set, @fn-get_client_name, @fn-set_client_name,
     @struct-Semver, @struct-Script (rhai), @struct-HandleBars (hbs) ; + @fn-update_cache
@@ -242,8 +247,8 @@ Raises:
     contractés chez eux.
 
 Handles:
-  Rien à la racine : pas de catch, pas de conversion implicite au-delà des 21
-    @core::convert::From dérivés par thiserror (7 non gated, 14 gated).
+  Rien à la racine : pas de catch, pas de conversion implicite au-delà des 23
+    @core::convert::From dérivés par thiserror (7 non gated, 16 gated).
 
 Tasks:
   [x] Déclarer les modules et variantes des clients de protocole (issues #56 et #57) : dans ./lib.rs,
@@ -272,7 +277,7 @@ Tasks:
     @fn-error_chain (chaîne pleine trois niveaux, effondrement du doublon verbatim, feuille
     seule, absence de faux positif sur cause distincte, terminaison cyclique bornée, plafond de
     32 sources avec « … ») qui verrouillent les cinq Scenario de la fonction. Couverts depuis :
-    les 32 Display (assertions de texte des 16 non gated et des 16 gated, dans les modules
+    les Display (assertions de texte des 16 non gated et des 18 gated, dans les modules
     `display_*` gated exécutés sur chaque porte de la batterie), la surface compilable à
     `--no-default-features` (module de test `surface_without_features`, gate `not(rhai)`, avec
     @variant-Error::RawHTTP et @variant-Error::UnsupportedMethod sans la feature `http`), le 3ᵉ champ caché
@@ -410,6 +415,11 @@ Tasks:
     `feeds`, `s3`, `http` : elles disent « host module / script » ; elles ajoutent « Rust clients
     (`FeedClient`, `PrometheusClient`, `LokiClient`, `S3Store`, `RestClient::http_get_async`) » à l'état
     produit du lot E. Jumelle de ./feeds.sdd, ./prometheus.sdd, ./loki.sdd, ./s3.sdd, ./http.sdd.
+  [x] Jumelle de ./diag.sdd (issue vynil-org/vynil-core#70) : déclarer `pub mod diag;` et `pub mod diag_mock;`
+    sous `#[cfg(feature = "diag")]` + @cfg_attr docsrs ; ajouter @variant-Error::Diag (`#[from]`
+    @crate::diag::DiagError, gated `diag`, Display `{0}` : le code stable `DIAG-00x` / `DIAGC-00x` est celui
+    de @crate::diag::DiagError) ; reprendre la table de doc des features, la prose de rustdoc des codes
+    stables et `Must` / `Exposes` / `References` à la clôture. Cochée dans le même commit que ./diag.sdd.
 
 Scenario: error_chain remonte la source de l'extérieur vers la racine
   Given une erreur à trois niveaux calquée sur un échec DNS reqwest
