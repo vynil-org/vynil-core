@@ -3,6 +3,35 @@
 All notable changes to `vynil-core` are documented here. The crate is pre-1.0: minor versions
 may break the public API, and every breaking change is listed explicitly.
 
+## 0.10.3
+
+A feature release, additive: one new off-by-default feature. No existing public API changes.
+
+### Added
+
+- **Feature `diag`** (#70, off by default; implies `k8s`, `rt` and `rhai`): a read client of the vynil
+  instances diagnostic API (the aggregated apiserver `admin.vynil.solidite.fr/v1`, `GET` only), on the
+  `loki` / `prometheus` pattern — the host provides the identity, the script only queries.
+  - `diag::DiagClient::get_item(kind, namespace, name, item)` (async, Rust first) over the
+    `kube::Client` the host hands over; the core never touches authentication. Arguments are validated
+    locally before any request (closed lists for `kind` and `item`, DNS-1123 for `namespace` and
+    `name`), the response is read as a bounded stream (`DiagConfig::max_bytes`, `truncated` never
+    silent, the end of a log kept by default) and exposed as `DiagResponse` with a structured `data`
+    view for JSON and YAML.
+  - Typed errors with stable codes, in two families: `DIAG-001`…`DIAG-007` and `DIAG-500` (the
+    diagnostic server, code kept) and `DIAGC-001`…`DIAGC-006` (the client, before the server), told
+    apart by the response body and never by the status alone. No message carries a token, a URL or the
+    `Display` of a `kube::Error`. Surfaced as the new gated variant `Error::Diag(DiagError)`.
+  - `diag::bearer_client(base, token)` for the "user token" case: builds a client on a base
+    `kube::Config` whose whole `auth_info` is replaced by the token and whose `headers` are emptied
+    (they can carry an identity), with `default_retry` turned off on the copy. A per-request
+    `Authorization` header is deliberately not offered: kube's auth layer overwrites it.
+  - The host module `diag::diag_module(client)` (one function, `get_item`, no access to the client or
+    its configuration) and the fixture-driven double `diag_mock::diag_mock_module(fixtures)`.
+  - Two constraints on the host: kube retries 429/503/504 by default (a persistent 503 then surfaces as
+    `Timeout`; set `default_retry = false` to obtain `Unavailable`), and `kube::Client::try_from` needs a
+    process-level rustls provider when several are compiled.
+
 ## 0.10.2
 
 A security release: dependency floors raised past four RustSec advisories. No public API change.
