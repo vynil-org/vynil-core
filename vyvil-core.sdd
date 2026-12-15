@@ -537,7 +537,7 @@ Tasks:
     explicites) et ./.opencode/agents/validator.md, sous la main de cette spec seule. Jumelle de la tâche
     de ./tooling.sdd et de celle de ./.github/workflows/workflows.sdd, lockstep des quatre emplacements,
     cochées dans le même commit.
-  [ ] Jumelle de ./src/diag.sdd (tâche « Découpler `diag` de `rhai` », 2026-12-15) : dans ./Cargo.toml `diag =
+  [x] Jumelle de ./src/diag.sdd (tâche « Découpler `diag` de `rhai` », 2026-12-15) : dans ./Cargo.toml `diag =
     ["dep:kube", "dep:k8s-openapi", "rt", "dep:http-body-util", "dep:secrecy"]` (ni `k8s` ni `rhai` ; `dep:k8s-openapi` fournit la feature de version `latest` dont `kube` a besoin, au prix de `schemars` dans le graphe) et son commentaire ; amender le
     catalogue (le module d'hôte `diag` et son double n'existent que sous `diag` + `rhai`) et le `Must` des
     contraintes de features (`diag` n'implique PAS `rhai`, à côté de `rt` et de l'isolabilité de `hbs`), ainsi que
@@ -545,7 +545,7 @@ Tasks:
     `rhai`) ; vérifier `cargo hack check --each-feature --no-dev-deps`, son pendant clippy et `cargo tree -i rhai
     --no-default-features --features diag` (doit échouer : `rhai` absent). Jumelle de ./src/diag.sdd, de
     ./src/lib.sdd et de ./tooling.sdd, cochée dans le même commit que la dernière d'entre elles.
-  [ ] Reprendre la batterie pour la porte neuve `--no-default-features --features diag,rhai` (test, et clippy
+  [x] Reprendre la batterie pour la porte neuve `--no-default-features --features diag,rhai` (test, et clippy
     `--all-targets -- -D warnings`) : ./AGENTS.md et ./.opencode/agents/validator.md, sous la main de cette spec
     seule ; la porte `diag` seule reste (noyau sans `rhai`). Jumelles de ./tooling.sdd et de
     ./.github/workflows/workflows.sdd, cochées dans le même commit.
