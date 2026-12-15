@@ -10,22 +10,20 @@
 //! this feature): same principles (byte ceiling, streamed reads, typed errors with stable codes,
 //! `truncated`), no shared code.
 //!
-//! The script face ([`crate::diag::diag_module`]) registers ONE function, `get_item(kind,
-//! namespace, name, item)`, over a host-built [`crate::diag::DiagClient`] bridged by
-//! [`crate::rt::block_on`]: the script never sees a client, a token, a URL, a
-//! [`crate::diag::DiagConfig`] nor a [`kube::Config`] (`diag.sdd`, `Must` « Exposer à la face
-//! script » and `Must not`). An error is a script failure carrying the `Display` of a
-//! [`crate::diag::DiagError`], codes included. The double ([`crate::diag_mock`]) shares
-//! the same registration shape: same name, same local validations, same output forms, no
-//! network. The Rust kernel keeps no Rhai type in any
-//! of its signatures; only the script face needs them.
+//! The script face (`crate::diag::diag_module`, compiled under `diag` AND `rhai` only)
+//! registers ONE function, `get_item(kind, namespace, name, item)`, over a host-built
+//! [`crate::diag::DiagClient`] bridged by [`crate::rt::block_on`]: the script never sees a
+//! client, a token, a URL, a [`crate::diag::DiagConfig`] nor a [`kube::Config`] (`diag.sdd`,
+//! `Must` « Exposer à la face script » and `Must not`). An error is a script failure carrying
+//! the `Display` of a [`crate::diag::DiagError`], codes included. The double
+//! (`crate::diag_mock`) shares the same registration shape: same name, same local validations,
+//! same output forms, no network. The Rust kernel keeps no Rhai type in any of its signatures;
+//! only the script face needs them, so a consumer without a scripting engine compiles the
+//! kernel of `diag` alone.
 
-use std::{fmt, sync::Arc, time::Duration};
+use std::{fmt, time::Duration};
 
 use http_body_util::BodyExt;
-use rhai::{Dynamic, FnNamespace, FuncRegistration, ImmutableString, Map, Module, serde::to_dynamic};
-
-use crate::{RhaiRes, engine::documented, rhai_err};
 
 /// Which end of an overflowing body the client keeps (`diag.sdd`, `Must` « Garder »).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -254,7 +252,7 @@ impl fmt::Debug for DiagClient {
 
 impl DiagClient {
     /// Builds the client over the host-provided [`kube::Client`]: no constructor without a
-    /// client, no fallback to `Client::try_default` nor to the providers of [`crate::k8s`]. The
+    /// client, no fallback to `Client::try_default` nor to the providers of `crate::k8s`. The
     /// kernel never reads, replaces nor adds an identity — the request goes out with the client
     /// as it is.
     #[must_use]
@@ -497,8 +495,8 @@ fn status_message(raw: &[u8]) -> String {
 }
 
 /// Formes courtes et plurielles de `kind`, liste fermée, comparaison exacte sensible à la casse.
-/// Source unique de la normalisation, partagée avec le double [`crate::diag_mock`] qui
-/// normalise le `kind` de ses fixtures avec exactement cette fonction.
+/// Source unique de la normalisation, partagée avec le double `crate::diag_mock` (sous
+/// `diag` + `rhai`) qui normalise le `kind` de ses fixtures avec exactement cette fonction.
 pub(crate) fn normalize_kind(kind: &str) -> crate::Result<&'static str> {
     match kind {
         "tenant" | "tenantinstances" => Ok("tenantinstances"),
@@ -513,7 +511,7 @@ pub(crate) fn normalize_kind(kind: &str) -> crate::Result<&'static str> {
 /// Les validations locales AVANT toute requête (diag.sdd, `Must` « Valider localement ») :
 /// liste fermée pour `kind` et `item` (formes courtes ramenées au pluriel), DNS-1123 pour
 /// `namespace` et `name`, comparaison exacte sensible à la casse. Rend le `kind` NORMALISÉ.
-/// Source unique du noyau et du double [`crate::diag_mock`], qui applique exactement les
+/// Source unique du noyau et du double `crate::diag_mock`, qui applique exactement les
 /// mêmes validations.
 pub(crate) fn validate_inputs(
     kind: &str,
@@ -729,178 +727,204 @@ pub fn bearer_client(base: &kube::Config, token: &str) -> crate::Result<kube::Cl
 }
 
 // ── Face script (diag.sdd, `Must` « Exposer à la face script ») ─────────────
+//
+// Gated `rhai` in its entirety: the kernel above keeps no Rhai type in any of its
+// signatures, `rhai` is what wires the host module and its double (diag.sdd, `Must`).
 
-/// What a script call is served by: the live client, or the fixture table of the
-/// [`crate::diag_mock`] twin — same module shape, same output forms.
-pub(crate) enum Backend {
-    /// Real client over the host-provided [`kube::Client`].
-    Live(DiagClient),
-    /// Fixture table of the mock: the queries to serve and their outcomes, no network.
-    Mock(Arc<Vec<MockEntry>>),
-}
+#[cfg(feature = "rhai")]
+mod script {
+    use std::sync::Arc;
 
-/// One entry of the [`Backend::Mock`] fixture table: the matched query (its `kind` is compared
-/// against the NORMALIZED kind of the script call, exact comparison) and the outcome served
-/// for it — an `Err` is rendered as-is, never rewritten.
-pub(crate) struct MockEntry {
-    /// Kind of the matched query, in the normalized (plural) form the comparison uses.
-    pub kind: String,
-    /// Namespace of the matched query.
-    pub namespace: String,
-    /// Name of the matched query.
-    pub name: String,
-    /// Item of the matched query.
-    pub item: String,
-    /// Outcome served for the matching query.
-    pub outcome: Result<DiagResponse, DiagError>,
-}
+    use rhai::{Dynamic, FnNamespace, FuncRegistration, ImmutableString, Map, Module, serde::to_dynamic};
 
-/// `///` comment and parameter names of `get_item` (carried under `metadata` only, one source
-/// for the real module and its mock twin).
-pub(crate) const GET_ITEM_DOC: &[&str] = &[
-    "/// Read one diagnostic item: `GET` on the vynil instances diagnostic API for `kind`",
-    "/// (tenant, service, system or their plural forms), in `namespace`, named `name`, item",
-    "/// `item` (clusterinfo, vynilconfig, packages, popularitycontest, state, children,",
-    "/// agentlog, childlogs, operatorlog). Renders `#{ body, content_type, redactions,",
-    "/// truncated, data }`. Fails as a script error carrying the error code (DIAGC-001 to",
-    "/// DIAGC-006 for the client, DIAG-001 to DIAG-007 and DIAG-500 for the server).",
-];
-pub(crate) const GET_ITEM_PARAMS: &[&str] = &[
-    "kind: string",
-    "namespace: string",
-    "name: string",
-    "item: string",
-    "map",
-];
+    use super::{DiagClient, DiagError, DiagResponse, ServerCode, validate_inputs};
+    use crate::{RhaiRes, engine::documented, rhai_err};
 
-/// Host module of the diagnostic client: the script function `get_item` bound to `client`,
-/// registrable by [`rhai::Engine::register_static_module`] under the host's chosen name. The
-/// module exposes NOTHING else — no getter of the client, of a token, of a URL, of the
-/// [`DiagConfig`] nor of the [`kube::Config`] (`diag.sdd`, `Must not`). There is no global
-/// registrar by design.
-#[must_use]
-pub fn diag_module(client: DiagClient) -> Module {
-    let mut module = Module::new();
-    set_get_item_fn(&mut module, Backend::Live(client));
-    module
-}
 
-/// Poses the script function `get_item` of the host-module shape on `module`, over one
-/// `backend`. Shared verbatim by [`diag_module`] and `diag_mock_module` so the two expose the
-/// same name, metadata and output forms.
-pub(crate) fn set_get_item_fn(module: &mut Module, backend: Backend) {
-    let _ = documented(
-        FuncRegistration::new("get_item").with_namespace(FnNamespace::Internal),
-        GET_ITEM_DOC,
-        GET_ITEM_PARAMS,
-    )
-    .set_into_module(
-        module,
-        move |kind: ImmutableString,
-              namespace: ImmutableString,
-              name: ImmutableString,
-              item: ImmutableString| {
-            get_item_impl(
-                &backend,
-                kind.as_str(),
-                namespace.as_str(),
-                name.as_str(),
-                item.as_str(),
-            )
-        },
-    );
-}
+    /// What a script call is served by: the live client, or the fixture table of the
+    /// [`crate::diag_mock`] twin — same module shape, same output forms.
+    pub(crate) enum Backend {
+        /// Real client over the host-provided [`kube::Client`].
+        Live(DiagClient),
+        /// Fixture table of the mock: the queries to serve and their outcomes, no network.
+        Mock(Arc<Vec<MockEntry>>),
+    }
 
-fn get_item_impl(backend: &Backend, kind: &str, namespace: &str, name: &str, item: &str) -> RhaiRes<Map> {
-    match backend {
-        Backend::Live(client) => {
-            // Le noyau est async : le pont rt::block_on est la seule porte async → sync de la
-            // face Rhai. L'échec du noyau revient tel quel : son Display porte le code
-            // (DIAGC-… / DIAG-…), jamais un jeton, une URL ni le Display d'un kube::Error.
-            let response =
-                crate::rt::block_on(client.get_item(kind, namespace, name, item)).and_then(|result| result);
-            response.map_err(rhai_err).and_then(response_to_map)
+    /// One entry of the [`Backend::Mock`] fixture table: the matched query (its `kind` is compared
+    /// against the NORMALIZED kind of the script call, exact comparison) and the outcome served
+    /// for it — an `Err` is rendered as-is, never rewritten.
+    pub(crate) struct MockEntry {
+        /// Kind of the matched query, in the normalized (plural) form the comparison uses.
+        pub kind: String,
+        /// Namespace of the matched query.
+        pub namespace: String,
+        /// Name of the matched query.
+        pub name: String,
+        /// Item of the matched query.
+        pub item: String,
+        /// Outcome served for the matching query.
+        pub outcome: Result<DiagResponse, DiagError>,
+    }
+
+    /// `///` comment and parameter names of `get_item` (carried under `metadata` only, one source
+    /// for the real module and its mock twin).
+    pub(crate) const GET_ITEM_DOC: &[&str] = &[
+        "/// Read one diagnostic item: `GET` on the vynil instances diagnostic API for `kind`",
+        "/// (tenant, service, system or their plural forms), in `namespace`, named `name`, item",
+        "/// `item` (clusterinfo, vynilconfig, packages, popularitycontest, state, children,",
+        "/// agentlog, childlogs, operatorlog). Renders `#{ body, content_type, redactions,",
+        "/// truncated, data }`. Fails as a script error carrying the error code (DIAGC-001 to",
+        "/// DIAGC-006 for the client, DIAG-001 to DIAG-007 and DIAG-500 for the server).",
+    ];
+    pub(crate) const GET_ITEM_PARAMS: &[&str] = &[
+        "kind: string",
+        "namespace: string",
+        "name: string",
+        "item: string",
+        "map",
+    ];
+
+    /// Host module of the diagnostic client: the script function `get_item` bound to `client`,
+    /// registrable by [`rhai::Engine::register_static_module`] under the host's chosen name. The
+    /// module exposes NOTHING else — no getter of the client, of a token, of a URL, of the
+    /// [`crate::diag::DiagConfig`] nor of the [`kube::Config`] (`diag.sdd`, `Must not`). There
+    /// is no global
+    /// registrar by design.
+    #[must_use]
+    pub fn diag_module(client: DiagClient) -> Module {
+        let mut module = Module::new();
+        set_get_item_fn(&mut module, Backend::Live(client));
+        module
+    }
+
+    /// Poses the script function `get_item` of the host-module shape on `module`, over one
+    /// `backend`. Shared verbatim by [`diag_module`] and `diag_mock_module` so the two expose the
+    /// same name, metadata and output forms.
+    pub(crate) fn set_get_item_fn(module: &mut Module, backend: Backend) {
+        let _ = documented(
+            FuncRegistration::new("get_item").with_namespace(FnNamespace::Internal),
+            GET_ITEM_DOC,
+            GET_ITEM_PARAMS,
+        )
+        .set_into_module(
+            module,
+            move |kind: ImmutableString,
+                  namespace: ImmutableString,
+                  name: ImmutableString,
+                  item: ImmutableString| {
+                get_item_impl(
+                    &backend,
+                    kind.as_str(),
+                    namespace.as_str(),
+                    name.as_str(),
+                    item.as_str(),
+                )
+            },
+        );
+    }
+
+    fn get_item_impl(backend: &Backend, kind: &str, namespace: &str, name: &str, item: &str) -> RhaiRes<Map> {
+        match backend {
+            Backend::Live(client) => {
+                // Le noyau est async : le pont rt::block_on est la seule porte async → sync de la
+                // face Rhai. L'échec du noyau revient tel quel : son Display porte le code
+                // (DIAGC-… / DIAG-…), jamais un jeton, une URL ni le Display d'un kube::Error.
+                let response = crate::rt::block_on(client.get_item(kind, namespace, name, item))
+                    .and_then(|result| result);
+                response.map_err(rhai_err).and_then(response_to_map)
+            }
+            Backend::Mock(entries) => {
+                // Les MÊMES validations locales que le noyau, AVANT toute consultation des
+                // fixtures (diag.sdd, `Must` « Servir le double ») : un refus ne regarde
+                // aucune fixture. Une requête valide sans fixture correspondante rend
+                // DIAG-002, comme le serveur pour une instance absente.
+                let kind = validate_inputs(kind, namespace, name, item).map_err(rhai_err)?;
+                mock_response(entries, kind, namespace, name, item)
+            }
         }
-        Backend::Mock(entries) => {
-            // Les MÊMES validations locales que le noyau, AVANT toute consultation des
-            // fixtures (diag.sdd, `Must` « Servir le double ») : un refus ne regarde
-            // aucune fixture. Une requête valide sans fixture correspondante rend
-            // DIAG-002, comme le serveur pour une instance absente.
-            let kind = validate_inputs(kind, namespace, name, item).map_err(rhai_err)?;
-            mock_response(entries, kind, namespace, name, item)
+    }
+
+    /// Response of the mock backend: the outcome of the fixture matching the query exactly
+    /// (normalized `kind`, `namespace`, `name`, `item`), [`DiagError::Server`] `DIAG-002` when
+    /// no fixture matches.
+    fn mock_response(
+        entries: &[MockEntry],
+        kind: &str,
+        namespace: &str,
+        name: &str,
+        item: &str,
+    ) -> RhaiRes<Map> {
+        let entry = entries.iter().find(|entry| {
+            entry.kind == kind && entry.namespace == namespace && entry.name == name && entry.item == item
+        });
+        match entry.map(|entry| &entry.outcome) {
+            Some(Ok(response)) => response_to_map(response.clone()),
+            Some(Err(error)) => Err(rhai_err(crate::Error::from(error.clone()))),
+            None => Err(rhai_err(crate::Error::from(DiagError::Server {
+                code: ServerCode::InstanceNotFound,
+                status: 404,
+                message: "Instance not found".to_string(),
+            }))),
         }
+    }
+
+    /// The [`DiagResponse`] as the script map `{ body, content_type, redactions, truncated, data }`
+    /// (`diag.sdd`, `Must` « Exposer à la face script ») : `body` in UTF-8 with replacement,
+    /// `content_type` the wire form, `redactions` `#{ distinct, occurrences }` or `()`, `data` the
+    /// structured view as a script value or `()`.
+    fn response_to_map(response: DiagResponse) -> RhaiRes<Map> {
+        let DiagResponse {
+            body,
+            content_type,
+            redactions,
+            truncated,
+            data,
+        } = response;
+        let mut map = Map::new();
+        map.insert(
+            "body".into(),
+            Dynamic::from(String::from_utf8_lossy(&body).into_owned()),
+        );
+        map.insert("content_type".into(), Dynamic::from(content_type.as_str()));
+        map.insert("redactions".into(), match redactions {
+            Some(redactions) => {
+                let mut counts = Map::new();
+                // `Dynamic::from` a une version inhérente générique (`T: Variant + Clone`) qui
+                // rangerait un `usize` brut en variante custom — invisible du script. Les comptages
+                // passent par `INT` (i64), comme `loki.rs` (saturation à `i64::MAX` : inatteignable
+                // en pratique, ces comptages viennent d'en-têtes décimaux).
+                counts.insert(
+                    "distinct".into(),
+                    Dynamic::from(i64::try_from(redactions.distinct).unwrap_or(i64::MAX)),
+                );
+                counts.insert(
+                    "occurrences".into(),
+                    Dynamic::from(i64::try_from(redactions.occurrences).unwrap_or(i64::MAX)),
+                );
+                Dynamic::from(counts)
+            }
+            None => Dynamic::UNIT,
+        });
+        map.insert("truncated".into(), Dynamic::from(truncated));
+        map.insert("data".into(), match data {
+            Some(value) => to_dynamic(value)?,
+            None => Dynamic::UNIT,
+        });
+        Ok(map)
     }
 }
 
-/// Response of the mock backend: the outcome of the fixture matching the query exactly
-/// (normalized `kind`, `namespace`, `name`, `item`), [`DiagError::Server`] `DIAG-002` when
-/// no fixture matches.
-fn mock_response(entries: &[MockEntry], kind: &str, namespace: &str, name: &str, item: &str) -> RhaiRes<Map> {
-    let entry = entries.iter().find(|entry| {
-        entry.kind == kind && entry.namespace == namespace && entry.name == name && entry.item == item
-    });
-    match entry.map(|entry| &entry.outcome) {
-        Some(Ok(response)) => response_to_map(response.clone()),
-        Some(Err(error)) => Err(rhai_err(crate::Error::from(error.clone()))),
-        None => Err(rhai_err(crate::Error::from(DiagError::Server {
-            code: ServerCode::InstanceNotFound,
-            status: 404,
-            message: "Instance not found".to_string(),
-        }))),
-    }
-}
-
-/// The [`DiagResponse`] as the script map `{ body, content_type, redactions, truncated, data }`
-/// (`diag.sdd`, `Must` « Exposer à la face script ») : `body` in UTF-8 with replacement,
-/// `content_type` the wire form, `redactions` `#{ distinct, occurrences }` or `()`, `data` the
-/// structured view as a script value or `()`.
-fn response_to_map(response: DiagResponse) -> RhaiRes<Map> {
-    let DiagResponse {
-        body,
-        content_type,
-        redactions,
-        truncated,
-        data,
-    } = response;
-    let mut map = Map::new();
-    map.insert(
-        "body".into(),
-        Dynamic::from(String::from_utf8_lossy(&body).into_owned()),
-    );
-    map.insert("content_type".into(), Dynamic::from(content_type.as_str()));
-    map.insert("redactions".into(), match redactions {
-        Some(redactions) => {
-            let mut counts = Map::new();
-            // `Dynamic::from` a une version inhérente générique (`T: Variant + Clone`) qui
-            // rangerait un `usize` brut en variante custom — invisible du script. Les comptages
-            // passent par `INT` (i64), comme `loki.rs` (saturation à `i64::MAX` : inatteignable
-            // en pratique, ces comptages viennent d'en-têtes décimaux).
-            counts.insert(
-                "distinct".into(),
-                Dynamic::from(i64::try_from(redactions.distinct).unwrap_or(i64::MAX)),
-            );
-            counts.insert(
-                "occurrences".into(),
-                Dynamic::from(i64::try_from(redactions.occurrences).unwrap_or(i64::MAX)),
-            );
-            Dynamic::from(counts)
-        }
-        None => Dynamic::UNIT,
-    });
-    map.insert("truncated".into(), Dynamic::from(truncated));
-    map.insert("data".into(), match data {
-        Some(value) => to_dynamic(value)?,
-        None => Dynamic::UNIT,
-    });
-    Ok(map)
-}
+#[cfg(feature = "rhai")] pub use script::diag_module;
+// Shared verbatim by the `crate::diag_mock` twin (same `diag` + `rhai` graph).
+#[cfg(feature = "rhai")]
+pub(crate) use script::{Backend, MockEntry, set_get_item_fn};
 
 // ── Tests ───────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rhai::Engine;
+    #[cfg(feature = "rhai")] use rhai::{Dynamic, Engine, Module};
     use serde_json::json;
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
@@ -2628,6 +2652,7 @@ mod tests {
     // Face script — module Rhai (diag.sdd, `Must` « Exposer à la face script »)
     // ══════════════════════════════════════════════════════════════════════
 
+    #[cfg(feature = "rhai")]
     fn diag_engine(module: Module) -> Engine {
         let mut engine = Engine::new();
         engine.register_static_module("diag", module.into());
@@ -2636,6 +2661,7 @@ mod tests {
 
     // ── Scenario « module Rhai, forme de la map » ──
 
+    #[cfg(feature = "rhai")]
     #[tokio::test(flavor = "multi_thread")]
     async fn scenario_module_rhai_forme_de_la_map() {
         let server = MockServer::start().await;
@@ -2688,6 +2714,7 @@ mod tests {
 
     // ── Scenario « module Rhai, erreur de script avec code » ──
 
+    #[cfg(feature = "rhai")]
     #[tokio::test(flavor = "multi_thread")]
     async fn scenario_module_rhai_erreur_de_script_avec_code() {
         let server = MockServer::start().await;
@@ -2726,6 +2753,7 @@ mod tests {
 
     // ── Scenario « le script n'a aucun accès au client ni à la config » ──
 
+    #[cfg(feature = "rhai")]
     #[tokio::test(flavor = "multi_thread")]
     async fn scenario_module_rhai_aucun_acces_au_client_ni_a_la_config() {
         let server = MockServer::start().await;

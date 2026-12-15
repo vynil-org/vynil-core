@@ -198,7 +198,8 @@ Must not:
     ./tooling.sdd les détient.
   Encoder un gate croisé `cfg(all(feature = ...))` dans une déclaration de module, de
     variante ou de fonction : les implications `k8s`/`oci`/`s3`/`http` ⇒ `rhai` sont portées par
-    ../Cargo.toml seul. Le doctest « Quick start » de la doc de crate est la seule occurrence
+    ../Cargo.toml seul. Seule exception de déclaration : `pub mod diag_mock;` sous
+    `cfg(all(feature = "diag", feature = "rhai"))`, car `diag` n'implique pas `rhai`. Le doctest « Quick start » de la doc de crate est la seule occurrence
     admise d'un gate croisé `all(...)` porté par la racine elle-même. Ce gate s'exprime par un
     `#![cfg_attr(all(feature = "rhai", feature = "hbs"), doc = ...)]` à la racine — aucun attribut
     de codeblock n'est capable de porter un `cfg`, et `cfg(...)` dans la liste d'attributs d'une
@@ -420,6 +421,11 @@ Tasks:
     @crate::diag::DiagError, gated `diag`, Display `{0}` : le code stable `DIAG-00x` / `DIAGC-00x` est celui
     de @crate::diag::DiagError) ; reprendre la table de doc des features, la prose de rustdoc des codes
     stables et `Must` / `Exposes` / `References` à la clôture. Cochée dans le même commit que ./diag.sdd.
+  [ ] Jumelle de ./diag.sdd (tâche « Découpler `diag` de `rhai` », 2026-12-15) : `pub mod diag_mock;` passe sous
+    `#[cfg(all(feature = "diag", feature = "rhai"))]` (`pub mod diag;` reste sous `diag`) ; la ligne `diag` de la
+    table de doc des features de ./lib.rs et la rustdoc des deux modules disent que `diag` n'implique plus `rhai`
+    (le noyau en est indépendant ; module d'hôte et double demandent `rhai` en plus) ; `Must` / `Exposes` /
+    `References` à la clôture. Cochée dans le même commit que ./diag.sdd.
 
 Scenario: error_chain remonte la source de l'extérieur vers la racine
   Given une erreur à trois niveaux calquée sur un échec DNS reqwest

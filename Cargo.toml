@@ -122,8 +122,11 @@ prometheus = ["query_client"]
 loki = ["query_client"]
 # Read client for the vynil instances diagnostic API (src/diag.rs, issue #70). Principle: the
 # HOST provides the identity (the kube::Client it hands over), the script only queries — GET-only
-# over the aggregated API, bounded streaming reads, typed errors. Off `default`.
-diag = ["k8s", "rt", "rhai", "dep:http-body-util", "dep:secrecy"]
+# over the aggregated API, bounded streaming reads, typed errors. The Rust core (`DiagClient`,
+# `bearer_client`, the types and the errors) is independent of `rhai`: like `rt` alone, this
+# feature does not imply it. The host module `diag::diag_module` and the double `diag_mock`
+# additionally need `rhai`. Off `default`.
+diag = ["dep:kube", "dep:k8s-openapi", "rt", "dep:http-body-util", "dep:secrecy"]
 # RSS/Atom feed reader (src/feeds.rs + its mock, issue vynil-org/vynil-core#56): stateless
 # `feed_read` and cursor-based `feed_poll` over feed-rs, fetched through `http::RestClient` and
 # bridged through `rt` (never tokio from a script). Implies `http`, `rt` and `rhai`; off `default`.

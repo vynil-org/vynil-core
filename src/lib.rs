@@ -30,7 +30,7 @@
 //! | `query_client` | ❌ | Shared read kernel of the protocol clients (`query_client::QueryClient`, `QueryClientConfig`, `QueryError`, public types): host-configured client, bounded streaming reads, auto step, typed errors. Enabled by `prometheus` or `loki`, which imply it. Implies `http`, `rt` and `rhai` |
 //! | `prometheus` | ❌ | Read connector for Prometheus-compatible APIs (`prometheus::prometheus_module` + `prometheus_mock::prometheus_mock_module`, async Rust client `prometheus::PrometheusClient`): a host module over the `query_client` kernel — the host configures the client, scripts only query. Implies `query_client` |
 //! | `loki` | ❌ | Read connector for Loki (`loki::loki_module` + `loki_mock::loki_mock_module`, async Rust client `loki::LokiClient`): a host module over the `query_client` kernel, same principle as `prometheus`, no shared code with it. Implies `query_client` |
-//! | `diag` | ❌ | Read client of the vynil instances diagnostic API (`diag::DiagClient`, `diag::bearer_client`, host module `diag::diag_module` + `diag_mock`): the host provides the identity (the `kube::Client`), the script only queries; GET-only, bounded streaming reads, typed errors with stable codes. Implies `k8s`, `rt` and `rhai` |
+//! | `diag` | ❌ | Read client of the vynil instances diagnostic API (`diag::DiagClient`, `diag::bearer_client`, host module `diag::diag_module` + `diag_mock`): the host provides the identity (the `kube::Client`), the script only queries; GET-only, bounded streaming reads, typed errors with stable codes. Implies `rt`; the host module `diag::diag_module` and the double `diag_mock` need `rhai` too — the Rust core (`diag::DiagClient`, `diag::bearer_client`) does not |
 //! | `feeds` | ❌ | RSS/Atom feed reading (`feeds::feed_read` / `feeds::feed_poll` + `feeds_mock`, feed-rs based; async Rust client `feeds::FeedClient`). Implies `http`, `rt` and `rhai` |
 //!
 //! ```toml
@@ -516,13 +516,15 @@ pub mod loki_mock;
 #[cfg_attr(docsrs, doc(cfg(feature = "diag")))]
 /// Read client of the vynil instances diagnostic API ([`diag::DiagClient`], [`diag::bearer_client`]):
 /// GET-only over the aggregated API, over a [`kube::Client`] the HOST provides — the host supplies
-/// the identity, the script only queries, through the host module [`diag::diag_module`]. Bounded
-/// streaming reads and typed errors; no Rhai type in the kernel.
+/// the identity, the script only queries, through the host module `diag::diag_module` (compiled
+/// under `diag` AND `rhai` only). Bounded streaming reads and typed errors; no Rhai type in the
+/// kernel: a consumer without a scripting engine uses the Rust core alone.
 pub mod diag;
-#[cfg(feature = "diag")]
-#[cfg_attr(docsrs, doc(cfg(feature = "diag")))]
+#[cfg(all(feature = "diag", feature = "rhai"))]
+#[cfg_attr(docsrs, doc(cfg(all(feature = "diag", feature = "rhai"))))]
 /// Fixture-driven double of the `diag` host module ([`diag_mock::diag_mock_module`]): same
-/// function name and same output shape, no network.
+/// function name and same output shape, no network. Needs `diag` AND `rhai` — like the host
+/// module it doubles; the Rust kernel of `diag` stands alone under `diag` only.
 pub mod diag_mock;
 
 #[cfg(feature = "feeds")]

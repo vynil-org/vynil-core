@@ -9,7 +9,7 @@ A feature release, additive: one new off-by-default feature. No existing public 
 
 ### Added
 
-- **Feature `diag`** (#70, off by default; implies `k8s`, `rt` and `rhai`): a read client of the vynil
+- **Feature `diag`** (#70, off by default; implies `rt`; the Rhai host module and the mock additionally need `rhai`): a read client of the vynil
   instances diagnostic API (the aggregated apiserver `admin.vynil.solidite.fr/v1`, `GET` only), on the
   `loki` / `prometheus` pattern — the host provides the identity, the script only queries.
   - `diag::DiagClient::get_item(kind, namespace, name, item)` (async, Rust first) over the

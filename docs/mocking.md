@@ -351,7 +351,7 @@ module and under this double, and returns the same form.
 
 ---
 
-## 7. `diag_mock` — feature `diag` (implies `k8s`, `rt`, `rhai`)
+## 7. `diag_mock` — feature `diag` (needs `diag` and `rhai`)
 
 ```rust
 pub fn diag_mock_module(fixtures: Vec<DiagFixture>) -> Module

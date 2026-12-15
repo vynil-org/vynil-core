@@ -57,7 +57,7 @@ crate's blocking native calls (`sleep`, network waits) interruptable per thread,
 | `feeds` | off | RSS/Atom feed reader — stateless `feed_read` and cursor-based `feed_poll`, plus their mock. Implies `http`, `rt` and `rhai` | `feed-rs` |
 | `prometheus` | off | Read connector for Prometheus-compatible APIs (Prometheus, Mimir, Thanos, VictoriaMetrics): a host module — the host configures the client, the script only queries. Implies `rhai` through the internal `query_client` kernel | — |
 | `loki` | off | Read connector for Loki: same host-module principle as `prometheus`, no shared code with it (the two features stay independent). Implies `rhai` through the internal `query_client` kernel | — |
-| `diag` | off | Read client for the vynil instances diagnostic API (aggregated API server, `GET` only): a host module — **the host provides the identity, the script queries** — plus its mock. Implies `k8s`, `rt` and `rhai` | `http-body-util`, `secrecy` |
+| `diag` | off | Read client for the vynil instances diagnostic API (aggregated API server, `GET` only): a host module — **the host provides the identity, the script queries** — plus its mock. Implies `rt`; the host module and the mock need `rhai` too — the Rust core does not | `http-body-util`, `secrecy` |
 
 `query_client` is a cargo feature that exists in `Cargo.toml` but is **internal**: it is the shared
 read kernel (host-configured client, bounded streaming reads, typed errors) that `prometheus` and

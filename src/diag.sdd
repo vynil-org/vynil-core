@@ -37,10 +37,15 @@ References:
     `X-Diag-Redactions`, types de contenu). Ce fichier est le consommateur, ce contrat fait foi.
 
 Must:
-  N'exister que sous la feature `diag` (`diag = ["k8s", "rt", "rhai", "dep:http-body-util",
-    "dep:secrecy"]`, hors `default` ; elle implique `k8s`, `rt` et `rhai`), avec
-    @cfg_attr docsrs, les deux modules publics. Le noyau Rust (@crate::diag::DiagClient et les types) ne
-    dépend d'aucun type Rhai dans sa signature ; seule la face script (@crate::diag::diag_module) en a besoin.
+  N'exister que sous la feature `diag` (`diag = ["dep:kube", "dep:k8s-openapi", "rt", "dep:http-body-util", "dep:secrecy"]`,
+    hors `default`), avec @cfg_attr docsrs sur les modules publics. `diag` n'implique NI `k8s` NI `rhai`
+    (décision du développeur principal, 2026-12-15 : un consommateur sans moteur de script — des outils
+    MCP — ne compile ni `rhai` ni `smartstring`, comme `rt` et `hbs` seuls) : le noyau Rust
+    (@crate::diag::DiagClient, @crate::diag::bearer_client, les types et les erreurs) ne cite aucun type
+    Rhai et se compile sous `--no-default-features --features diag`. La face script
+    (@crate::diag::diag_module, son `Backend`, son implémentation) et le double @crate::diag_mock
+    n'existent que sous `diag` ET `rhai` (`#[cfg(all(feature = "diag", feature = "rhai"))]`) : c'est
+    `rhai` qui câble les liaisons, comme `rhai,shell` ou `rhai,fs`.
   Construire @crate::diag::DiagClient par `DiagClient::new(client: @kube::Client, config: DiagConfig)` :
     aucun constructeur sans client, aucun repli sur `Client::try_default` ni sur les providers de
     ./k8s.rs. Le noyau ne lit, ne remplace ni n'ajoute JAMAIS d'identité (aucun en-tête
@@ -160,8 +165,9 @@ Must not:
   Partager du code avec ./query_client.rs, ./loki.rs ou ./prometheus.rs.
 
 Depends on:
-  ./k8s.rs — la feature `k8s` seulement (le crate @kube), aucun symbole de ./k8s.rs.
-  ./rt.rs — @crate::rt::block_on (face script).
+  Le crate @kube (dépendance optionnelle activée par `diag`, qui n'active PAS la feature `k8s`) ; aucun
+    symbole de ./k8s.rs, aucun provider global.
+  ./rt.rs — @crate::rt::block_on (face script, sous `rhai`) ; @tokio (feature `rt`) pour le noyau.
   @kube::Client, @kube::Config, @kube::config::AuthInfo, @kube::client::Body — transport brut.
   tokio — `time::timeout`. http, http-body-util — trames du corps (dépendance optionnelle de `diag`, déclarée
     dans ../Cargo.toml). secrecy — le @secrecy::SecretString du jeton de @kube::config::AuthInfo, que kube
@@ -200,8 +206,9 @@ Exposes:
       `BadResponse(String)` (`DIAGC-006`, statut, type de contenu ou corps inattendu).
   @crate::diag::bearer_client — `pub fn(base: &kube::Config, token: &str) -> crate::Result<kube::Client>`,
     décrit dans Must.
-  @crate::diag::diag_module — `#[must_use] pub fn(client: DiagClient) -> @rhai::Module`.
-  @crate::diag_mock::diag_mock_module — `pub fn(fixtures: Vec<DiagFixture>) -> @rhai::Module` ;
+  @crate::diag::diag_module — `#[must_use] pub fn(client: DiagClient) -> @rhai::Module`, sous `diag` + `rhai`.
+  @crate::diag_mock::diag_mock_module — `pub fn(fixtures: Vec<DiagFixture>) -> @rhai::Module`, sous
+    `diag` + `rhai` ;
     @crate::diag_mock::DiagFixture — `pub struct { kind, namespace, name, item: String, outcome:
     Result<DiagResponse, DiagError> }`.
 
@@ -261,6 +268,28 @@ Tasks:
     `cargo test --no-default-features --features diag` et
     `cargo clippy --no-default-features --features diag --all-targets -- -D warnings`, puis les inscrire
     dans ../AGENTS.md et dans la définition de `validator`.
+  [x] Découpler `diag` de `rhai` (décision du développeur principal 2026-12-15, avant toute publication, donc
+    sans rupture) : dans ./diag.rs, gater par `#[cfg(feature = "rhai")]` les imports `rhai`/`engine::documented`/
+    `rhai_err`/`RhaiRes`, la section « Face script » (`Backend`, `MockEntry`, `GET_ITEM_DOC`/`_PARAMS`, `diag_module`,
+    `set_get_item_fn`, `get_item_impl`, `mock_response`, `response_to_map`) et les tests `scenario_module_rhai_*`,
+    `meme_script_*` et `metadata` (le noyau et ses tests restent sans `rhai`) ; dans ./diag_mock.rs, gater le module
+    entier. Une session de code, tests d'abord : ajouter les verrous de compilation des deux graphes (porte
+    `cargo test --no-default-features --features diag` : noyau seul ; porte `... --features diag,rhai` : face script et
+    mock) et vérifier que `cargo tree -i rhai --no-default-features --features diag` ne trouve pas `rhai`. Jumelles
+    nommées ci-dessous, cochées dans le même commit.
+  [x] Jumelle de ./lib.sdd : `pub mod diag_mock;` gaté `all(feature = "diag", feature = "rhai")` ; la ligne `diag` de la
+    table de doc des features de ./lib.rs ne dit plus « Implies `k8s`, `rt` and `rhai` » mais « Implies `rt` ; the
+    host module and the double need `rhai` too ».
+  [x] Jumelle de ../vyvil-core.sdd : feature `diag = ["dep:kube", "dep:k8s-openapi", "rt", "dep:http-body-util", "dep:secrecy"]` dans
+    ../Cargo.toml (plus de `k8s` ni de `rhai`), catalogue et `Must` des contraintes de features (`diag` n'implique PAS
+    `rhai`, à côté de `rt` et `hbs`), ../CHANGELOG.md ; la porte `diag,rhai` dans la batterie.
+  [x] Jumelle de ../tooling.sdd et de ../.github/workflows/workflows.sdd : la porte `--no-default-features --features
+    diag,rhai` (test et clippy) en plus de `--features diag`, dans les quatre emplacements du lockstep (tooling.sdd,
+    ../AGENTS.md, ../.opencode/agents/validator.md, ../.github/workflows/test.yml) ; le décompte du ruleset `main`
+    passe de 22 à 23 checks (à reprendre à la clôture ; mise à jour côté dépôt par le développeur principal).
+  [x] Jumelle de ../docs.sdd : ./docs/rhai_helpers.md (section 19 et table de la feature), ./docs/mocking.md (section
+    7) et ../README.md (ligne `diag`) : `diag` n'implique plus `rhai` ; le noyau Rust est utilisable sans moteur de
+    script ; la face script et le mock demandent `rhai` en plus.
 
 Scenario: chaque item nominal
   Given un faux apiserver servant, pour chacun des neuf items, la réponse du contrat du serveur
@@ -454,6 +483,17 @@ Scenario: le mock refuse comme le réel
   When le script appelle le mock avec un `kind` inconnu, un namespace invalide, ou une instance sans
     fixture
   Then les échecs sont `DIAGC-001`, `DIAGC-001`, puis `DIAG-002`, sans fixture consultée pour les deux premiers
+
+Scenario: diag sans rhai, le noyau seul
+  Given une compilation `--no-default-features --features diag`
+  Then @crate::diag::DiagClient, @crate::diag::bearer_client, @crate::diag::DiagError et les types du noyau
+    existent et leurs tests passent ; ni @crate::diag::diag_module ni @crate::diag_mock n'existent ; le
+    crate `rhai` est absent du graphe de dépendances (`cargo tree -i rhai` ne le trouve pas)
+
+Scenario: diag avec rhai, face script et mock
+  Given une compilation `--no-default-features --features diag,rhai`
+  Then @crate::diag::diag_module et @crate::diag_mock::diag_mock_module existent et les Scenario « module
+    Rhai », « même script sous le vrai module et sous le mock » et « le mock refuse comme le réel » passent
 
 Scenario: sans la feature diag, rien n'existe
   Given une compilation sans `diag`

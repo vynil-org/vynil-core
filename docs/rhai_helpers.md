@@ -178,7 +178,7 @@ identical: the documentation is pure metadata, with no second copy of the regist
 | `query_client` *(internal; implies `http`, `rt`, `rhai`)* | the shared read kernel the `prometheus` and `loki` connectors are built on (sections 17, 18) — a consumer activates one of those, never this one alone | n/a — Rust API only, registers nothing of its own |
 | `prometheus` *(implies `query_client` → `http`, `rt`, `rhai`)* | the `prometheus` host module — `query`, `query_range` (see section 17) | **no** — the host registers the configured module under its own name |
 | `loki` *(implies `query_client` → `http`, `rt`, `rhai`)* | the `loki` host module — `query_range` (see section 18) | **no** — the host registers the configured module under its own name |
-| `diag` *(implies `k8s`, `rt`, `rhai`)* | the `diag` host module — the read client of the vynil instances diagnostic API, `get_item` (see section 19) | **no** — the host registers the configured module under its own name |
+| `diag` *(implies `rt`; needs `rhai` too for the module)* | the `diag` host module — the read client of the vynil instances diagnostic API, `get_item` (see section 19) | **no** — the host registers the configured module under its own name |
 
 ---
 
@@ -957,8 +957,7 @@ kernel function.
 ## 19. Feature `diag` — host module (the host registers it)
 
 Read client of the vynil instances diagnostic API — an aggregated API server
-(`admin.vynil.solidite.fr/v1`, `GET` only) — feature `diag` (off by default; `diag = ["k8s", "rt",
-"rhai"]`, plus the `http-body-util` and `secrecy` dependencies). The principle behind it: **the host
+(`admin.vynil.solidite.fr/v1`, `GET` only) — feature `diag` (off by default; `diag = ["dep:kube", "dep:k8s-openapi", "rt"]`, plus the `http-body-util` and `secrecy` dependencies; it does **not** imply `rhai`: the Rust core — `DiagClient`, `bearer_client` — compiles without it, and `diag_module` / `diag_mock` appear when `rhai` is enabled too). The principle behind it: **the host
 provides the identity, the script queries.** The identity is what varies here — a service account
 for an autonomous job, a user token for an interactive query — not just the URL. The host builds a
 `vynil_core::diag::DiagClient` on its own `kube::Client` and a `DiagConfig`, derives a Rhai `Module`
