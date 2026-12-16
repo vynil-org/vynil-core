@@ -277,6 +277,8 @@ Tasks:
     de `rhai` » de ./src/diag.sdd) — `diag` n'implique plus `rhai` (table des features, entête de la section 19 et
     de la section 7 du mock, ligne du README), le noyau Rust est utilisable sans moteur de script, le module d'hôte
     et le double demandent `rhai` en plus. Jumelle de ./src/diag.sdd, cochée dans le même commit.
+  [ ] Suivre `0.11.0` (issue #81) : extraits `vynil-core = "0.11"` de ./README.md ; dans les pages de
+    ./docs/, ce qui décrit `Unreachable` et `BadResponse` de `diag`.
 
 Done when:
   Les trois pages et ./README.md ne contiennent plus une phrase contredisant la spec d'un module,

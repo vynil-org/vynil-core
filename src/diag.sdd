@@ -111,9 +111,19 @@ Must:
     @crate::diag::DiagError::Timeout, jamais en `Unavailable`. Pour distinguer `Unavailable`, l'hôte pose
     `default_retry = false` sur la @kube::Config de son client (décision du développeur principal,
     2026-12-15) ; cette contrainte est documentée (tâche jumelle de ../docs.sdd).
-  Mapper EXPLICITEMENT les échecs du transport : un @kube::Error (connexion refusée, DNS, TLS, canal fermé)
-    est @crate::diag::DiagError::Unreachable portant un message FIXE ; le `Display` d'un @kube::Error n'est
-    JAMAIS repris dans un message, un log ni un `Debug`, car il peut embarquer l'URL. Pour les erreurs
+  Mapper EXPLICITEMENT les échecs du transport : un @kube::Error (connexion refusée, DNS, TLS, canal fermé),
+    à l'envoi comme en lisant un corps 2xx, est @crate::diag::DiagError::Unreachable { cause } (issue #81).
+    Le `Display` d'un @kube::Error n'est JAMAIS repris dans un message, un log ni un `Debug`, car il peut
+    embarquer l'URL. `cause` est le `Display` de la source la PLUS PROFONDE de la chaîne
+    @std::error::Error::source (`Connection refused (os error 111)`, `invalid peer certificate:
+    UnknownIssuer`), bornée à 512 caractères. Deux exceptions rendent un libellé FIXE à la place : une chaîne
+    qui passe par une erreur d'authentification de kube (`authentication failed` : la sortie d'un plugin
+    `exec` peut porter un jeton), et un texte contenant `://` (`details withheld`). Une chaîne sans source
+    rend `transport error`.
+  Porter le statut HTTP de @crate::diag::DiagError::BadResponse { status: Option<u16>, message } :
+    `Some(statut)` dès qu'une réponse a été reçue (2xx compris), `None` sinon (issue #81).
+  Déclarer @crate::diag::DiagError `#[non_exhaustive]`.
+  Pour les erreurs
     d'avant le serveur qui relaient un message de l'apiserver (`Unauthorized`, `Unavailable`), seul le
     champ `message` d'un objet `Status` Kubernetes est repris, borné à 512 caractères (relais assumé par le
     développeur principal, 2026-12-15 : utile au diagnostic RBAC) ; un corps qui n'est pas un `Status`
@@ -205,8 +215,9 @@ Exposes:
       (`DIAGC-002`, `401`/`403` du kube-apiserver : jeton refusé ou pas de droit sur l'API agrégée) ;
       `Unavailable { status, message }` (`DIAGC-003`, `503` ou `404` sans corps `DIAG-…` : API
       agrégée indisponible ou non enregistrée) ;
-      `Unreachable` (`DIAGC-004`, source injoignable, message fixe) ; `Timeout` (`DIAGC-005`) ;
-      `BadResponse(String)` (`DIAGC-006`, statut, type de contenu ou corps inattendu).
+      `Unreachable { cause: String }` (`DIAGC-004`, source injoignable, `Display` : `DIAGC-004 diagnostic
+      source unreachable: {cause}`) ; `Timeout` (`DIAGC-005`) ; `BadResponse { status: Option<u16>,
+      message: String }` (`DIAGC-006`, statut, type de contenu ou corps inattendu). Enum `#[non_exhaustive]`.
   @crate::diag::bearer_client — `pub fn(base: &kube::Config, token: &str) -> crate::Result<kube::Client>`,
     décrit dans Must.
   @crate::diag::diag_module — `#[must_use] pub fn(client: DiagClient) -> @rhai::Module`, sous `diag` + `rhai`.
@@ -296,6 +307,9 @@ Tasks:
   [x] Amortir la troncature par la fin dans ./diag.rs (revue de #77) : le `drain` à chaque trame rend le coût
     quadratique. Fonction privée `push_tail`, coupe finale à `max_bytes`, `truncated` dès que le flux dépasse
     `max_bytes`. Scenario « flux de petites trames, coupe amortie ».
+  [ ] Conserver la cause des `Unreachable` et le statut des `BadResponse`, rendre `DiagError`
+    `#[non_exhaustive]` (issue #81), selon les deux `Must` et les trois Scenario neufs. Jumelles dans
+    ../vyvil-core.sdd (0.11.0) et ../docs.sdd.
 
 Scenario: chaque item nominal
   Given un faux apiserver servant, pour chacun des neuf items, la réponse du contrat du serveur
@@ -391,6 +405,20 @@ Scenario: source injoignable sans fuite d'URL
   Given un client dont le serveur refuse la connexion, avec une URL `https://user:pass@host.invalid:6443`
   Then l'erreur est `Unreachable` (`DIAGC-004`) et son `Display` et son `Debug` ne contiennent ni
     `user`, ni `pass`, ni `host.invalid`, ni le `Display` du @kube::Error
+
+Scenario: la cause distingue les échecs de transport
+  Given un port fermé, puis un serveur TLS dont le certificat n'est signé par aucune autorité connue du client
+  Then les deux erreurs sont `Unreachable` et leurs `cause` diffèrent, la seconde nommant le certificat
+  And aucune `cause` ne contient l'URL ni le jeton, y compris avec une URL de base à identifiants
+
+Scenario: cause d'authentification et texte à URL masqués
+  Given une chaîne d'erreur passant par une erreur d'authentification de kube dont le texte porte un jeton, puis
+    une chaîne dont la source la plus profonde contient `https://user:pass@host`
+  Then `cause` vaut respectivement `authentication failed` et `details withheld`
+
+Scenario: statut d'une réponse inattendue
+  Given un `500` sans corps `DIAG-…`, puis un `200` sans `Content-Type`
+  Then l'erreur est `BadResponse` avec `status` `Some(500)` puis `Some(200)`
 
 Scenario: délai dépassé
   Given un faux apiserver qui retarde sa réponse au-delà de `timeout`, puis un autre qui stoppe le corps en

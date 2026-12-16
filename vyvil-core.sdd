@@ -549,6 +549,8 @@ Tasks:
     `--all-targets -- -D warnings`) : ./AGENTS.md et ./.opencode/agents/validator.md, sous la main de cette spec
     seule ; la porte `diag` seule reste (noyau sans `rhai`). Jumelles de ./tooling.sdd et de
     ./.github/workflows/workflows.sdd, cochées dans le même commit.
+  [ ] Livrer `0.11.0` (issue #81, cassant) : ../Cargo.toml, ../Cargo.lock, entrée ../CHANGELOG.md listant
+    `Unreachable { cause }`, `BadResponse { status, message }` et `#[non_exhaustive]` sur `DiagError`.
 
 Done when:
   Chaque fichier de `src/` est couvert par une spec revue (`Owns` groupé admis pour les mocks),
