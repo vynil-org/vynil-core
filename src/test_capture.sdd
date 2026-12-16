@@ -39,7 +39,7 @@ Exposes:
   `pub(crate)` : `CapturedEvent { level, field, value }`, `capture_events`, `messages`.
 
 Tasks:
-  [ ] Créer ./test_capture.rs depuis les Scenario ci-dessous, tests d'abord. Jumelle de ./lib.sdd.
+  [x] Créer ./test_capture.rs depuis les Scenario ci-dessous, tests d'abord. Jumelle de ./lib.sdd.
 
 Scenario: évènements et champs rendus dans l'ordre
   Given une closure qui émet `warn!("un")`, puis `info!(err = "boum")`, et rend `42`

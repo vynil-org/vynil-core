@@ -184,7 +184,7 @@ Tasks:
     d'avant (deux `block_on`), le test hors runtime ÉCHOUE sur le panic d'origine « A Tokio 1.x context was
     found, but it is being shutdown » ; le test `current_thread` verrouille l'erreur explicite, pas l'absence
     d'un second `block_on`.
-  [ ] Remplacer le harnais local de capture `tracing` de ./feeds.rs par @crate::test_capture (issue #80) : mêmes
+  [x] Remplacer le harnais local de capture `tracing` de ./feeds.rs par @crate::test_capture (issue #80) : mêmes
     assertions, plus aucun appel direct à `with_default`. Voir ./test_capture.sdd.
 
 Scenario: Atom et RSS 2.0 donnent les mêmes FeedEntry

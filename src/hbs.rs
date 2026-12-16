@@ -789,7 +789,6 @@ mod dir_skip_tests {
 /// assertionner un warn LÀ OÙ `hbs.sdd` le nomme (précédents : `warn_tests` de ce fichier,
 /// harnais de `src/engine.rs`). Passe par le harnais partagé `crate::test_capture`
 /// (confiné au fil courant, `src/test_capture.sdd`) — les tests Rust tournent en parallèle.
-/// Le module `warn_tests` garde le sien, non réécrit.
 #[cfg(test)]
 mod warn_capture {
     use super::HandleBars;
