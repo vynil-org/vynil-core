@@ -25,7 +25,10 @@ References:
   ./docs/rhai_helpers.md et ./docs/mocking.md — pages tenues par ../docs.sdd (tâche jumelle).
 
 Must:
-  N'exister que sous la feature `loki` (`loki = ["query_client"]`, qui implique `http`, `rt` et
+  Séparer noyau et face script (issue #78) : sous `loki` seule, le noyau Rust compile, se teste et
+    `cargo tree -i rhai` ne trouve pas `rhai` ; n'existent que sous `loki` + `rhai` : `loki_module`, les conversions `to_rhai_map` et tout ./loki_mock.rs. Avec `rhai`,
+    chemins, signatures et comportement sont inchangés.
+  N'exister que sous la feature `loki` (`loki = ["query_client"]`, qui implique `http` et `rt`, pas
     `rhai` ; hors `default`), avec @cfg_attr docsrs, les deux modules publics.
   Exposer une fonction de script `query_range(expr, start, end, limit, direction)` par un module
     d'hôte et lui seul (pas d'enregistreur global, motif de ./prometheus.sdd). `start` et `end` : un
@@ -105,6 +108,8 @@ Tasks:
     Tests d'abord depuis les Scenario « LokiClient » ci-dessous. Reprendre `Purpose`, `Exposes` et `Must`
     à la clôture. Clos (synthèse validator verte, 2026-11-20) ; même duplication voulue des contrôles
     d'entrée que ./prometheus.sdd.
+  [ ] Découpler de `rhai` (issue #78) selon le premier `Must` : tests d'abord, les tests de script gatés
+    sur `rhai`, le noyau testé sans lui. Jumelles : ../vyvil-core.sdd, ./lib.sdd, ../tooling.sdd.
 
 Scenario: requête de plage nominale
   Given un faux Loki servant deux flux de trois lignes
@@ -164,3 +169,8 @@ Scenario: LokiClient plafonne la limite et refuse une entrée invalide
 Done when:
   Chaque Scenario est un test vert, la batterie de ../tooling.sdd passe (porte `loki` et
     `--all-features`), et les tâches jumelles sont cochées dans le même commit.
+
+Scenario: noyau sans rhai (loki)
+  Given la crate compilée avec la seule feature `loki`, sans `default`
+  Then le noyau Rust compile, ses tests passent, et `rhai` est absent du graphe
+  And avec `loki` + `rhai` la face script existe sous les mêmes chemins

@@ -36,8 +36,8 @@ References:
     pas l'hôte » (../vyvil-core.sdd) ; la rustdoc d'exemple du module le montre.
   ./Cargo.toml — `default = ["http", "crypto", "rhai", "hbs", "hbs-scripting"]` (ligne 50) :
     `http` est LE module réseau par défaut, contrairement à `oci`/`s3`/`k8s` ;
-    `http = ["dep:reqwest", "dep:schemars", "dep:tokio", "rhai", "dep:rustls-pki-types"]`
-    (ligne 76) implique `rhai`.
+    `http = ["dep:reqwest", "dep:schemars", "rt", "dep:rustls-pki-types"]`
+    n'implique pas `rhai`.
     @reqwest déclaré optionnel `0.12.24` avec `default-features = false` et features
     ["rustls-tls", "charset", "http2", "system-proxy"] — bascule rustls jouée 2026-10-10,
     `default-tls`/native-tls EXCLUS du graphe (mesuré : zéro native-tls/hyper-tls sous
@@ -64,6 +64,11 @@ References:
     imposée par l'API Rhai » et « signature publique exposée sur crates.io »), 7 @core::marker::must_use.
 
 Must:
+  Séparer noyau et face script (issue #78) : sous `http` seule, le noyau Rust compile, se teste et
+    `cargo tree -i rhai` ne trouve pas `rhai` ; n'existent que sous `http` + `rhai` : les méthodes `rhai_*`, `baseurl_rhai`/`headers_reset_rhai`/`add_header_rhai`, `headers_get`, les fonctions `json_subset`/`json_equal` de script, `http_get_yaml`, les enregistreurs et leurs modules, et tout ./http_mock.rs (déclaré par ./lib.rs). Avec `rhai`,
+    chemins, signatures et comportement sont inchangés.
+  Les en-têtes de @crate::http::RestClient sont portés par une `BTreeMap<String, String>` privée : même ordre
+    d'envoi (clés triées) et même remplacement d'une clé reposée qu'avec l'ancienne @rhai::Map.
   N'exister tous deux que sous la porte `http`, avec @cfg_attr docsrs, `http` inclus dans
     `default` (./Cargo.toml 50, ./lib.rs 339-346) — le mock est compilé pour tout le monde.
   Construire @crate::http::RestClient (`#[derive(Clone, Debug)]`, cinq champs PRIVÉS :
@@ -586,6 +591,8 @@ Tasks:
     Reprendre `Exposes` et `Purpose` à la clôture.
   [x] Remplacer le harnais local de capture `tracing` de ./http.rs par @crate::test_capture (issue #80) : mêmes
     assertions, plus aucun appel direct à `with_default`. Voir ./test_capture.sdd.
+  [ ] Découpler de `rhai` (issue #78) selon le premier `Must` : tests d'abord, les tests de script gatés
+    sur `rhai`, le noyau testé sans lui. Jumelles : ../vyvil-core.sdd, ./lib.sdd, ../tooling.sdd.
 
 Scenario: http par défaut mais jamais auto-wired
   Given la crate en default (`http` y est, ./Cargo.toml ligne 50) et un
@@ -824,3 +831,8 @@ Scenario: http_get_async fonctionne là où http_get refuse
   Then la réponse porte le statut et le corps du serveur
   When `http_get` est appelé sous le même runtime
   Then il rend l'erreur explicite `requires a multi-thread tokio runtime`, sans panique, comme avant
+
+Scenario: noyau sans rhai (http)
+  Given la crate compilée avec la seule feature `http`, sans `default`
+  Then le noyau Rust compile, ses tests passent, et `rhai` est absent du graphe
+  And avec `http` + `rhai` la face script existe sous les mêmes chemins
