@@ -5,9 +5,19 @@ may break the public API, and every breaking change is listed explicitly.
 
 ## 0.11.0
 
-A breaking release, limited to the `diag` feature (#81).
+A breaking release: the `diag` errors (#81) and, for Rust code building or destructuring `K8sGeneric`, `k8s` (#79).
+
+### Added
+
+- **`k8s` over a host-provided client** (#79): `k8s::K8sContext` and `k8s::k8s_module_with(context)`,
+  the same functions as `k8s_module()` bound to one `kube::Client`, with its own discovery cache, no
+  fallback to the process-wide providers, and no label or owner reference unless set. The existing
+  global entries are unchanged.
 
 ### Breaking
+
+- `k8s::K8sGeneric` carries its context in a private field: it can no longer be built with a struct
+  literal, nor exhaustively destructured, outside the crate.
 
 - `diag::DiagError::Unreachable` is now `Unreachable { cause: String }`: the `Display` of the deepest
   source of the transport error (`authentication failed` for a kube authentication error,

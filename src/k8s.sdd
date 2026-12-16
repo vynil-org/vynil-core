@@ -22,6 +22,9 @@ Purpose:
     insensible et pluriel, `list` figé au snapshot de construction, `get_meta` renvoyant l'objet
     complet, `exist` toujours vrai, `created` recevant une vue fusionnée que `patch` ne remplit
     jamais.
+  À côté de ce contexte global, un contexte À CLIENT FOURNI PAR L'HÔTE (@crate::k8s::K8sContext,
+    @crate::k8s::k8s_module_with, issue #79) sert la même implémentation sous une autre identité ou un autre
+    cluster, sans provider ni statique.
 
 Owns:
   ./k8s.rs
@@ -468,12 +471,16 @@ Raises:
     les deux `expect` posés par la migration sur le résolveur sont retirés, la panique n'y
     est plus contractuelle que pour l'initialisation de `CLIENT`/`CACHE`, où elle reste un
     `expect`).
+  Contexte à instance (issue #79) : un échec de discovery est rendu en @variant-Error::KubeError par
+    @crate::k8s::K8sContext::resource et en exception script par le `resource` de son module (jamais de
+    panique) ; sur `current_thread`, les deux rendent la même erreur du pont que le contexte global. La
+    panique de @crate::get_client_name non câblé sur patch/apply vaut aussi pour une instance.
 
 Handles:
   Providers « premier gagne » (@core::cell::OnceLock) jamais réécrasables — une réinitialisation
-    de contexte en process est IMPOSSIBLE par design, figé et documenté (un process = un
-    contexte).
-  @std::sync::LazyLock + @tokio::sync::RwLock : l'init discovery panique au premier touch ;
+    du contexte GLOBAL en process est IMPOSSIBLE par design, figé et documenté. Des contextes à instance
+    (issue #79) coexistent avec lui et entre eux.
+  @std::sync::LazyLock + @tokio::sync::RwLock (contexte global) : l'init discovery panique au premier touch ;
     @crate::k8s::update_cache est la SEULE voie douce de rattrapage (ancien cache gardé, le panic
     du premier touch EST définitif pour ce static — un hôte doit garantir que le premier appel
     réussit, sinon le pod redémarre : décision actée).
@@ -485,9 +492,12 @@ Handles:
 
 Tasks:
 
+  [x] Verrouiller le Scenario « instance, raw, workloads et refresh restent sur son client » (validation de
+    #79 : router ces chemins vers le global laissait les tests verts). Test seul, plus la rustdoc de
+    `refresh_cache`, qui dit à tort que le cache d'instance n'y est jamais initialisé.
   [x] Introduire le contexte interne (issue #79), refactor PUR : plus aucune lecture de statique hors du contexte
     global, aucun changement de comportement, les tests existants passent SANS modification.
-  [ ] Ajouter le contexte à instance, `K8sContext` et `k8s_module_with` (issue #79), selon les `Must` et les
+  [x] Ajouter le contexte à instance, `K8sContext` et `k8s_module_with` (issue #79), selon les `Must` et les
     Scenario « instance ». Jumelles : ../vyvil-core.sdd (CHANGELOG 0.11.0), ../docs.sdd.
   [x] Jumeau module du double (issue #47) : ajouter @crate::k8s_mock::k8s_mock_module dans ./k8s_mock.rs,
     qui partage la liste de registrations de @crate::k8s_mock::k8s_mock_rhai_register (une seule
@@ -895,4 +905,11 @@ Scenario: instance, découverte en échec sans panique
 Scenario: instance, même surface que le module global
   Given `k8s_module()` et `k8s_module_with(contexte)`
   Then les deux ensembles de signatures de fonctions sont égaux
+
+Scenario: instance, raw, workloads et refresh restent sur son client
+  Given un faux apiserver d'instance et AUCUN provider global, dans un processus neuf
+  When son module appelle `new_raw().get_url`, les quatre constructeurs de workloads et `update_crd_cache`
+    après une première résolution
+  Then chacun envoie sa requête à ce serveur, aucune panique de câblage global ne survient, et le refresh
+    redemande la discovery à ce serveur
 
