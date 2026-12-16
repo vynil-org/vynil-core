@@ -85,7 +85,10 @@ Must:
     par défaut (cas courant : les dernières lignes d'un log) ou le DÉBUT au choix de l'hôte
     (`DiagConfig::keep`, énum @crate::diag::Keep `End` par défaut, `Start`). Pour `Json` et `Yaml`, le DÉBUT
     est toujours gardé, quel que soit `keep` (la fin d'un document structuré n'a pas de sens). Garder la
-    fin impose de lire TOUT le flux, en mémoire bornée par `max_bytes` (tampon glissant) ; garder le début
+    fin impose de lire TOUT le flux, en mémoire bornée (tampon glissant d'au plus `2 × max_bytes`, ramené à
+    `max_bytes` avant d'être rendu) ; la coupe du tampon est AMORTIE — jamais à chaque trame au-delà du
+    plafond, seulement quand la trame suivante le ferait dépasser `2 × max_bytes` — pour que le coût reste
+    linéaire en la taille du flux, quel que soit son découpage (revue de #77). Garder le début
     arrête la lecture au plafond. Dans les deux cas le plafond ne dit rien au serveur : il borne ce que
     le client conserve et, pour `Start`, ce qu'il consomme. Pour `End`, le débit lu n'est borné que par le délai
     global (décision du développeur principal 2026-12-15 : acceptable, pas de second plafond).
@@ -290,6 +293,9 @@ Tasks:
   [x] Jumelle de ../docs.sdd : ./docs/rhai_helpers.md (section 19 et table de la feature), ./docs/mocking.md (section
     7) et ../README.md (ligne `diag`) : `diag` n'implique plus `rhai` ; le noyau Rust est utilisable sans moteur de
     script ; la face script et le mock demandent `rhai` en plus.
+  [x] Amortir la troncature par la fin dans ./diag.rs (revue de #77) : le `drain` à chaque trame rend le coût
+    quadratique. Fonction privée `push_tail`, coupe finale à `max_bytes`, `truncated` dès que le flux dépasse
+    `max_bytes`. Scenario « flux de petites trames, coupe amortie ».
 
 Scenario: chaque item nominal
   Given un faux apiserver servant, pour chacun des neuf items, la réponse du contrat du serveur
@@ -395,6 +401,16 @@ Scenario: dépassement du plafond sur un log, fin conservée
   Given un `text/plain` de 100 000 octets et `max_bytes = 1_000`, `keep = End`
   Then `truncated` vaut `true`, `body` fait au plus 1 000 octets et égale les derniers octets du flux, la
     mémoire reste bornée, et la coupure tombe sur une frontière UTF-8
+
+Scenario: flux de petites trames, coupe amortie
+  Given un `text/plain` de 100 000 octets non périodiques servi en trames de 7 octets, `max_bytes = 1_000`,
+    `keep = End`
+  Then `truncated` vaut `true` et `body` égale exactement les 1 000 derniers octets du flux
+  When un flux de 1 500 octets est lu avec le même plafond (dépassé sans que le tampon atteigne 2 000)
+  Then `truncated` vaut `true` et `body` égale les 1 000 derniers octets
+  And la fonction privée `push_tail(&mut Vec<u8>, &[u8], max)` qui alimente la fenêtre ne coupe pas tant que
+    le tampon plus la trame tient dans `2 × max` ; au-delà elle le ramène aux `max` derniers octets ; même sur
+    une trame isolée plus grande que `2 × max`, le tampon ne dépasse jamais `2 × max`
 
 Scenario: dépassement du plafond sur un log, début conservé
   Given le même corps et `keep = Start`

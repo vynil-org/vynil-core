@@ -29,7 +29,7 @@ use http_body_util::BodyExt;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Keep {
     /// Keep the END of the stream (default): the last lines of a log, the common case. Requires
-    /// reading the whole stream, memory bounded by a sliding window of `DiagConfig::max_bytes`.
+    /// reading the whole stream, memory bounded by a sliding window of at most twice `DiagConfig::max_bytes`.
     End,
     /// Keep the START: the reading stops at the ceiling.
     Start,
@@ -344,6 +344,9 @@ impl DiagClient {
         let sliding = matches!(content_type, ContentType::Text) && matches!(self.config.keep, Keep::End);
         let mut kept: Vec<u8> = Vec::new();
         let mut truncated = false;
+        // Octets TOTALS du flux lus (branche glissante) : `truncated` vaut `true` dès que le
+        // total dépasse `max`, même si le tampon n'a jamais atteint `2 × max` (revue de #77).
+        let mut seen = 0usize;
         let mut done = false;
         while !done {
             match body.frame().await {
@@ -356,12 +359,11 @@ impl DiagClient {
                         continue;
                     }
                     if sliding {
-                        kept.extend_from_slice(&data);
-                        if kept.len() > self.config.max_bytes {
-                            let drop = kept.len().saturating_sub(self.config.max_bytes);
-                            kept.drain(..drop);
-                            truncated = true;
-                        }
+                        seen = seen.saturating_add(data.len());
+                        // Coupe AMORTIE : le tampon ne coupe que lorsque la trame le ferait
+                        // dépasser 2 × max (coût linéaire, revue de #77).
+                        push_tail(&mut kept, &data, self.config.max_bytes);
+                        truncated = seen > self.config.max_bytes;
                     } else {
                         let room = self.config.max_bytes.saturating_sub(kept.len());
                         if data.len() >= room {
@@ -387,9 +389,14 @@ impl DiagClient {
             // « Aucune altération hors troncature ») : tant que `truncated` vaut `false`,
             // `body` est l'image exacte des octets reçus, même UTF-8 invalide.
             if sliding {
-                // La coupure de la fenêtre tombe au DÉBUT du tampon : l'aligner sur une
-                // frontière de caractère UTF-8 (les octets de continuation en tête sont les
-                // restes d'un caractère coupé).
+                // Coupe finale : le tampon peut porter jusqu'à 2 × max octets entre deux
+                // coupures amorties — le ramener aux `max` derniers octets, PUIS aligner la
+                // coupure sur une frontière de caractère UTF-8 (les octets de continuation en
+                // tête sont les restes d'un caractère coupé).
+                if kept.len() > self.config.max_bytes {
+                    let drop = kept.len().saturating_sub(self.config.max_bytes);
+                    kept.drain(..drop);
+                }
                 skip_leading_continuations(&mut kept);
             } else if matches!(content_type, ContentType::Text) {
                 trim_incomplete_tail(&mut kept);
@@ -636,6 +643,26 @@ fn skip_leading_continuations(kept: &mut Vec<u8>) {
         .position(|byte| (*byte & 0xC0) != 0x80)
         .unwrap_or(kept.len());
     kept.drain(..start);
+}
+
+/// Alimente la fenêtre glissante de la troncature par la FIN (revue de #77) : la coupe est
+/// AMORTIE — le tampon grossit tant que `kept` plus `data` tient dans `2 × max`, et n'est
+/// ramené aux `max` derniers octets de `(kept + data)` que la trame suivante ferait dépasser
+/// cette borne, pour que le coût reste linéaire en la taille du flux quel que soit son
+/// découpage. Même une trame isolée plus grande que `2 × max` ne laisse jamais le tampon
+/// dépasser `2 × max` : seule sa queue est copiée.
+fn push_tail(kept: &mut Vec<u8>, data: &[u8], max: usize) {
+    let limit = max.saturating_mul(2);
+    if kept.len().saturating_add(data.len()) <= limit {
+        kept.extend_from_slice(data);
+        return;
+    }
+    // Au-delà de 2 × max : ne conserver que les `max` derniers octets de (kept + data).
+    let from_data = data.len().min(max);
+    let from_kept = max.saturating_sub(from_data);
+    let drop = kept.len().saturating_sub(from_kept);
+    kept.drain(..drop);
+    kept.extend_from_slice(&data[data.len().saturating_sub(from_data)..]);
 }
 
 /// Retire une queue de caractère UTF-8 incomplète (une coupure de FIN qui mordre un caractère) ;
@@ -2196,6 +2223,169 @@ mod tests {
                 "max_bytes={max_bytes} : body = les derniers octets exacts du flux"
             );
         }
+    }
+
+    // ══════════════════════════════════════════════════════════════════════
+    // Scenario « flux de petites trames, coupe amortie »
+    // ══════════════════════════════════════════════════════════════════════
+
+    /// Octets NON PÉRIODIQUES (LCG 64 bits) : toute fenêtre du flux est unique, un décalage
+    /// de la fenêtre glissante ne peut donc pas passer inaperçu. ASCII imprimable : chaque
+    /// position d'octet est une frontière UTF-8, les 1 000 derniers octets attendus par le
+    /// Scenario commencent exactement sur une frontière de caractère.
+    fn non_periodic_stream(len: usize) -> Vec<u8> {
+        let mut state = 0x243F_6A88_85A3_08D3u64;
+        (0..len)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                0x20 + u8::try_from((state >> 33) & 0xFF).unwrap_or(0) % 0x5F
+            })
+            .collect()
+    }
+
+    /// Scenario « flux de petites trames, coupe amortie » : 100 000 octets non périodiques
+    /// servis en trames de 7 octets, `max_bytes = 1_000`, `keep = End` — `truncated: true` et
+    /// le corps égale EXACTEMENT les 1 000 derniers octets du flux. Second cas : un flux de
+    /// 1 500 octets sous le même plafond — dépassé sans que le tampon n'atteigne 2 000,
+    /// `truncated` doit valoir `true` quand même.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn scenario_flux_de_petites_trames_coupe_amortie() {
+        let big = non_periodic_stream(100_000);
+        let small = non_periodic_stream(1_500);
+        let served_big = big.clone();
+        let served_small = small.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind du faux serveur brut");
+        let addr = listener.local_addr().expect("adresse du faux serveur");
+        tokio::spawn(async move {
+            // Une connexion par cas : le corps est servi en trames chunked de 7 octets,
+            // puis la trame terminale.
+            for body in [served_big, served_small] {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let mut buf = [0u8; 2048];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+                let head =
+                    b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ntransfer-encoding: chunked\r\n\r\n";
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, head).await;
+                for chunk in body.chunks(7) {
+                    write_chunk(&mut sock, chunk).await;
+                }
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, b"0\r\n\r\n").await;
+            }
+        });
+        let mut config = kube::Config::new(format!("http://{addr}").parse().expect("uri du faux serveur"));
+        config.default_retry = false;
+        let client = DiagClient::new(kube_client_from(config), DiagConfig {
+            max_bytes: 1_000,
+            keep: Keep::End,
+            ..DiagConfig::default()
+        });
+        let resp = client
+            .get_item("tenant", "ns1", "inst", "agentlog")
+            .await
+            .expect("100 000 octets en trames de 7");
+        assert!(resp.truncated, "dépassement : truncated: true");
+        assert_eq!(
+            resp.body,
+            &big[big.len() - 1_000..],
+            "body = exactement les 1 000 derniers octets du flux"
+        );
+        // 1 500 octets : plafond dépassé sans que le tampon n'atteigne 2 000.
+        let resp = client
+            .get_item("tenant", "ns1", "inst", "agentlog")
+            .await
+            .expect("1 500 octets en trames de 7");
+        assert!(
+            resp.truncated,
+            "truncated dès que le flux total dépasse max, même sans que le tampon \
+             n'atteigne 2 × max"
+        );
+        assert_eq!(
+            resp.body,
+            &small[small.len() - 1_000..],
+            "body = les 1 000 derniers octets du flux"
+        );
+    }
+
+    /// `push_tail` : tant que le tampon plus la trame tient dans `2 × max`, ajout sans coupe
+    /// — la borne `2 × max` exacte est incluse dans « tient ».
+    #[test]
+    fn push_tail_sous_le_double_ajoute_sans_couper() {
+        let max = 10;
+        let mut kept = vec![1u8; 6];
+        let data: Vec<u8> = (0..14u8).collect(); // 6 + 14 == 2 × max : la borne tient
+        push_tail(&mut kept, &data, max);
+        let mut expected = vec![1u8; 6];
+        expected.extend_from_slice(&data);
+        assert_eq!(kept, expected, "tampon + trame ≤ 2 × max : ajout intégral");
+        assert_eq!(kept.len(), 20);
+        // Strictement sous la borne : idem.
+        let mut kept2 = vec![0u8; 3];
+        push_tail(&mut kept2, &[7u8; 16], max); // 3 + 16 = 19 < 20
+        assert_eq!(kept2.len(), 19);
+        assert_eq!(&kept2[..3], &[0u8; 3], "rien n'est coupé");
+        assert_eq!(&kept2[3..], &[7u8; 16]);
+    }
+
+    /// `push_tail` : au-delà de `2 × max`, ne conserve que les `max` derniers octets de
+    /// (kept + data).
+    #[test]
+    fn push_tail_au_dela_du_double_ramene_aux_max_derniers_octets() {
+        let max = 10;
+        let mut kept: Vec<u8> = (1..=6).collect();
+        let data: Vec<u8> = (11..20).collect(); // 6 + 9 = 15 ≤ 20 : ajout
+        push_tail(&mut kept, &data, max);
+        assert_eq!(kept.len(), 15);
+        let data2: Vec<u8> = (21..30).collect(); // 15 + 9 = 24 > 20 : coupe
+        push_tail(&mut kept, &data2, max);
+        let mut concat = vec![1u8, 2, 3, 4, 5, 6, 11, 12, 13, 14, 15, 16, 17, 18, 19];
+        concat.extend_from_slice(&data2);
+        assert_eq!(
+            kept,
+            concat[concat.len() - max..],
+            "au-delà : les max derniers octets de (kept + data)"
+        );
+        assert_eq!(kept.len(), max);
+    }
+
+    /// `push_tail` : même sur une trame isolée plus grande que `2 × max`, le tampon ne
+    /// dépasse jamais `2 × max` — seule sa queue est copiée.
+    #[test]
+    fn push_tail_trame_isolee_plus_grande_que_le_double_ne_copie_que_sa_queue() {
+        let max = 10;
+        let mut kept = vec![1u8; 6];
+        let data: Vec<u8> = vec![0xA5; 40]; // 40 > 2 × max
+        push_tail(&mut kept, &data, max);
+        assert_eq!(kept, vec![0xA5; 10], "seule la queue de la trame est conservée");
+        assert!(kept.len() <= 2 * max, "le tampon ne dépasse jamais 2 × max");
+    }
+
+    /// `push_tail` alimenté en trames de 7 octets : invariant du tampon glissant — toujours
+    /// borné à `2 × max`, toujours un suffixe du flux lu.
+    #[test]
+    fn push_tail_flux_de_petites_trames_tampon_jamais_plus_grand_que_le_double() {
+        let max = 10;
+        let stream = non_periodic_stream(3_000);
+        let mut kept: Vec<u8> = Vec::new();
+        let mut seen = 0usize;
+        for frame in stream.chunks(7) {
+            push_tail(&mut kept, frame, max);
+            seen += frame.len();
+            assert!(kept.len() <= 2 * max, "tampon borné à 2 × max");
+            assert_eq!(
+                kept,
+                &stream[seen - kept.len()..seen],
+                "le tampon est toujours un suffixe du flux lu jusqu'ici"
+            );
+        }
+        assert!(
+            kept.len() >= max,
+            "flux dépassant max : le tampon vaut au moins max"
+        );
+        assert_eq!(kept, &stream[stream.len() - kept.len()..]);
     }
 
     /// Must « N'exprimer AUCUN jeton ni URL … dans un Debug » : le `Debug` de `DiagClient`
