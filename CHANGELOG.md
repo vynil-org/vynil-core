@@ -3,6 +3,19 @@
 All notable changes to `vynil-core` are documented here. The crate is pre-1.0: minor versions
 may break the public API, and every breaking change is listed explicitly.
 
+## 0.11.0
+
+A breaking release, limited to the `diag` feature (#81).
+
+### Breaking
+
+- `diag::DiagError::Unreachable` is now `Unreachable { cause: String }`: the `Display` of the deepest
+  source of the transport error (`authentication failed` for a kube authentication error,
+  `details withheld` for a text holding an URL). A TLS name mismatch still names the server host. Its message becomes `DIAGC-004 diagnostic source unreachable: {cause}`.
+- `diag::DiagError::BadResponse(String)` is now `BadResponse { status: Option<u16>, message: String }`.
+  Its message is unchanged.
+- `diag::DiagError` is now `#[non_exhaustive]`.
+
 ## 0.10.3
 
 A feature release, additive: one new off-by-default feature. No existing public API changes.

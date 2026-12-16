@@ -119,7 +119,10 @@ Must:
     UnknownIssuer`), bornée à 512 caractères. Deux exceptions rendent un libellé FIXE à la place : une chaîne
     qui passe par une erreur d'authentification de kube (`authentication failed` : la sortie d'un plugin
     `exec` peut porter un jeton), et un texte contenant `://` (`details withheld`). Une chaîne sans source
-    rend `transport error`.
+    rend `transport error`. Limites assumées (validation de #81) : un certificat au mauvais nom cite le nom
+    d'hôte et les noms du certificat (l'hôte n'est pas l'URL) ; la garantie « ni jeton ni URL » vaut pour les
+    clients construits par kube (@crate::diag::bearer_client compris) — les textes d'erreur des couches @tower
+    qu'un hôte écrit lui-même sont de sa responsabilité, seul `://` les masque.
   Porter le statut HTTP de @crate::diag::DiagError::BadResponse { status: Option<u16>, message } :
     `Some(statut)` dès qu'une réponse a été reçue (2xx compris), `None` sinon (issue #81).
   Déclarer @crate::diag::DiagError `#[non_exhaustive]`.
@@ -307,7 +310,7 @@ Tasks:
   [x] Amortir la troncature par la fin dans ./diag.rs (revue de #77) : le `drain` à chaque trame rend le coût
     quadratique. Fonction privée `push_tail`, coupe finale à `max_bytes`, `truncated` dès que le flux dépasse
     `max_bytes`. Scenario « flux de petites trames, coupe amortie ».
-  [ ] Conserver la cause des `Unreachable` et le statut des `BadResponse`, rendre `DiagError`
+  [x] Conserver la cause des `Unreachable` et le statut des `BadResponse`, rendre `DiagError`
     `#[non_exhaustive]` (issue #81), selon les deux `Must` et les trois Scenario neufs. Jumelles dans
     ../vyvil-core.sdd (0.11.0) et ../docs.sdd.
 
