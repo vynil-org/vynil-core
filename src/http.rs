@@ -1,21 +1,27 @@
 //! HTTP client (`RestClient`) and free helpers (`http_get_yaml`, `headers_get`).
 //!
-//! Requires the `http` feature (which implies `rhai`). All requests use the global
-//! client identity from [`crate::set_client_name`] as `User-Agent`.
+//! Requires the `http` feature: the Rust core (`RestClient`, headers held by a plain
+//! `BTreeMap`, the `http_*`/`body_*`/`json_*`/`obj_*` faces and the pure JSON comparators)
+//! stands under `http` alone (issue #78); the Rhai face (`rhai_*` methods,
+//! `headers_get`/`headers_has`, `http_get_yaml`, the script `json_subset`/`json_equal`
+//! glue, `http_rhai_register`/`http_module`) additionally needs `rhai`. All requests use
+//! the global client identity from [`crate::set_client_name`] as `User-Agent`.
 
+use crate::Error;
+#[cfg(feature = "rhai")]
 use crate::{
-    Error, RhaiRes,
+    RhaiRes,
     engine::{Target, register_at, register_engine_only_at, register_free_at, register_type_at},
     rhai_err,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use reqwest::{Certificate, Client, Response};
-use rhai::{Dynamic, Engine, Map, Module};
+#[cfg(feature = "rhai")] use rhai::{Dynamic, Engine, Map, Module};
 use rustls_pki_types::{CertificateDer, pem::PemObject};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use serde_yaml;
+use std::collections::BTreeMap;
 use tracing::{debug, warn};
 
 /// Request timeout applied to every client built by [`RestClient::get_client`] and by
@@ -76,7 +82,7 @@ pub enum DeleteMethod {
 #[derive(Clone, Debug)]
 pub struct RestClient {
     baseurl: String,
-    headers: Map,
+    headers: BTreeMap<String, String>,
     server_ca: Option<String>,
     client_key: Option<String>,
     client_cert: Option<String>,
@@ -88,7 +94,7 @@ impl RestClient {
     pub fn new(base: &str) -> Self {
         Self {
             baseurl: base.to_string(),
-            headers: Map::new(),
+            headers: BTreeMap::new(),
             server_ca: None,
             client_cert: None,
             client_key: None,
@@ -113,6 +119,8 @@ impl RestClient {
     }
 
     /// [`Self::baseurl`] variant for Rhai (returns nothing).
+    #[cfg(feature = "rhai")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "rhai")))]
     #[allow(clippy::needless_pass_by_value)] // signature imposée par l'API Rhai (vyvil-core.sdd)
     pub fn baseurl_rhai(&mut self, base: String) {
         self.baseurl(base.as_str());
@@ -120,26 +128,29 @@ impl RestClient {
 
     /// Clears all custom headers (chainable).
     pub fn headers_reset(&mut self) -> &mut RestClient {
-        self.headers = Map::new();
+        self.headers = BTreeMap::new();
         self
     }
 
     /// [`Self::headers_reset`] variant for Rhai (returns nothing).
+    #[cfg(feature = "rhai")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "rhai")))]
     pub fn headers_reset_rhai(&mut self) {
         self.headers_reset();
     }
 
     /// Adds a header sent on every request (chainable). A name already present is replaced
     /// WITHOUT REGARD TO CASE — HTTP header names are case-insensitive, the last value and the
-    /// last case win. Multi-valued headers are not supported (the rhai map has unique keys).
+    /// last case win. Multi-valued headers are not supported (the map has unique keys).
     pub fn add_header(&mut self, key: &str, value: &str) -> &mut RestClient {
         self.headers.retain(|k, _| !k.eq_ignore_ascii_case(key));
-        self.headers
-            .insert(key.to_string().into(), value.to_string().into());
+        self.headers.insert(key.to_string(), value.to_string());
         self
     }
 
     /// [`Self::add_header`] variant for Rhai (returns nothing).
+    #[cfg(feature = "rhai")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "rhai")))]
     #[allow(clippy::needless_pass_by_value)] // signature imposée par l'API Rhai (vyvil-core.sdd)
     pub fn add_header_rhai(&mut self, key: String, value: String) {
         self.add_header(key.as_str(), value.as_str());
@@ -262,7 +273,7 @@ impl RestClient {
         let client = self.get_client().map_err(Error::ReqwestError)?;
         let mut req = client.get(format!("{}/{}", self.baseurl, path));
         for (key, val) in self.headers.clone() {
-            req = req.header(key.to_string(), val.to_string());
+            req = req.header(key, val);
         }
         req.send().await.map_err(Error::ReqwestError)
     }
@@ -296,6 +307,8 @@ impl RestClient {
     ///
     /// Returns a Rhai error if the request fails (full cause chain via [`crate::error_chain`])
     /// or if the response body cannot be read.
+    #[cfg(feature = "rhai")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "rhai")))]
     #[allow(clippy::needless_pass_by_value)] // signature imposée par l'API Rhai (vyvil-core.sdd)
     pub fn rhai_get(&mut self, path: String) -> RhaiRes<Map> {
         let mut ret = Map::new();
@@ -347,7 +360,7 @@ impl RestClient {
             Ok(client) => {
                 let mut req = client.head(format!("{}/{}", self.baseurl, path));
                 for (key, val) in self.headers.clone() {
-                    req = req.header(key.to_string(), val.to_string());
+                    req = req.header(key, val);
                 }
                 crate::rt::block_on(async move { req.send().await })
                     .and_then(|r| r.map_err(Error::ReqwestError))
@@ -395,6 +408,8 @@ impl RestClient {
     /// # Errors
     ///
     /// Returns a Rhai error if the request fails (full cause chain via [`crate::error_chain`]).
+    #[cfg(feature = "rhai")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "rhai")))]
     #[allow(clippy::needless_pass_by_value)] // signature imposée par l'API Rhai (vyvil-core.sdd)
     pub fn rhai_head(&mut self, path: String) -> RhaiRes<Map> {
         let mut ret = Map::new();
@@ -435,7 +450,7 @@ impl RestClient {
                     .patch(format!("{}/{}", self.baseurl, path))
                     .body(body.to_string());
                 for (key, val) in self.headers.clone() {
-                    req = req.header(key.to_string(), val.to_string());
+                    req = req.header(key, val);
                 }
                 crate::rt::block_on(async move { req.send().await })
                     .and_then(|r| r.map_err(Error::ReqwestError))
@@ -491,6 +506,8 @@ impl RestClient {
     ///
     /// Returns a Rhai error if the body cannot be serialized, the request fails (full cause
     /// chain via [`crate::error_chain`]) or the response body cannot be read.
+    #[cfg(feature = "rhai")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "rhai")))]
     #[allow(clippy::needless_pass_by_value)] // signature imposée par l'API Rhai (vyvil-core.sdd)
     pub fn rhai_patch(&mut self, path: String, val: Dynamic) -> RhaiRes<Map> {
         let body = if val.is_string() {
@@ -551,7 +568,7 @@ impl RestClient {
                     .put(format!("{}/{}", self.baseurl, path))
                     .body(body.to_string());
                 for (key, val) in self.headers.clone() {
-                    req = req.header(key.to_string(), val.to_string());
+                    req = req.header(key, val);
                 }
                 crate::rt::block_on(async move { req.send().await })
                     .and_then(|r| r.map_err(Error::ReqwestError))
@@ -607,6 +624,8 @@ impl RestClient {
     ///
     /// Returns a Rhai error if the body cannot be serialized, the request fails (full cause
     /// chain via [`crate::error_chain`]) or the response body cannot be read.
+    #[cfg(feature = "rhai")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "rhai")))]
     #[allow(clippy::needless_pass_by_value)] // signature imposée par l'API Rhai (vyvil-core.sdd)
     pub fn rhai_put(&mut self, path: String, val: Dynamic) -> RhaiRes<Map> {
         let body = if val.is_string() {
@@ -667,7 +686,7 @@ impl RestClient {
                     .post(format!("{}/{}", self.baseurl, path))
                     .body(body.to_string());
                 for (key, val) in self.headers.clone() {
-                    req = req.header(key.to_string(), val.to_string());
+                    req = req.header(key, val);
                 }
                 crate::rt::block_on(async move { req.send().await })
                     .and_then(|r| r.map_err(Error::ReqwestError))
@@ -723,6 +742,8 @@ impl RestClient {
     ///
     /// Returns a Rhai error if the body cannot be serialized, the request fails (full cause
     /// chain via [`crate::error_chain`]) or the response body cannot be read.
+    #[cfg(feature = "rhai")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "rhai")))]
     #[allow(clippy::needless_pass_by_value)] // signature imposée par l'API Rhai (vyvil-core.sdd)
     pub fn rhai_post(&mut self, path: String, val: Dynamic) -> RhaiRes<Map> {
         let body = if val.is_string() {
@@ -783,7 +804,7 @@ impl RestClient {
                 let mut req = client.post(format!("{}/{}", self.baseurl, path)).form(params);
                 for (key, val) in self.headers.clone() {
                     if !key.eq_ignore_ascii_case("Content-Type") {
-                        req = req.header(key.to_string(), val.to_string());
+                        req = req.header(key, val);
                     }
                 }
                 crate::rt::block_on(async move { req.send().await })
@@ -801,6 +822,8 @@ impl RestClient {
     ///
     /// Returns a Rhai error on a composite form value, if the request fails (full cause chain
     /// via [`crate::error_chain`]) or the response body cannot be read.
+    #[cfg(feature = "rhai")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "rhai")))]
     #[allow(clippy::needless_pass_by_value)] // signature imposée par l'API Rhai (vyvil-core.sdd)
     pub fn rhai_post_form(&mut self, path: String, val: Map) -> RhaiRes<Map> {
         let mut params: Vec<(String, String)> = Vec::with_capacity(val.len());
@@ -860,7 +883,7 @@ impl RestClient {
             Ok(client) => {
                 let mut req = client.delete(format!("{}/{}", self.baseurl, path));
                 for (key, val) in self.headers.clone() {
-                    req = req.header(key.to_string(), val.to_string());
+                    req = req.header(key, val);
                 }
                 crate::rt::block_on(async move { req.send().await })
                     .and_then(|r| r.map_err(Error::ReqwestError))
@@ -917,6 +940,8 @@ impl RestClient {
     ///
     /// Returns a Rhai error if the request fails (full cause chain via [`crate::error_chain`])
     /// or the response body cannot be read.
+    #[cfg(feature = "rhai")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "rhai")))]
     #[allow(clippy::needless_pass_by_value)] // signature imposée par l'API Rhai (vyvil-core.sdd)
     pub fn rhai_delete(&mut self, path: String) -> RhaiRes<Map> {
         let mut ret = Map::new();
@@ -1059,7 +1084,7 @@ impl RestClient {
                     .delete(format!("{}/{}", self.baseurl, path))
                     .body(body.to_string());
                 for (key, val) in self.headers.clone() {
-                    req = req.header(key.to_string(), val.to_string());
+                    req = req.header(key, val);
                 }
                 crate::rt::block_on(async move { req.send().await })
                     .and_then(|r| r.map_err(Error::ReqwestError))
@@ -1117,6 +1142,8 @@ impl RestClient {
     ///
     /// Returns a Rhai error if the body cannot be serialized, the request fails (full cause
     /// chain via [`crate::error_chain`]) or the response body cannot be read.
+    #[cfg(feature = "rhai")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "rhai")))]
     #[allow(clippy::needless_pass_by_value)] // signature imposée par l'API Rhai (vyvil-core.sdd)
     pub fn rhai_delete_with_body(&mut self, path: String, val: Dynamic) -> RhaiRes<Map> {
         let body = if val.is_string() {
@@ -1212,6 +1239,8 @@ fn get_response_text(response: Response) -> crate::Result<String> {
 /// `Vec<(String, String)>` returned as the `headers` field of `get`/`post`/... results — it
 /// carries no rhai-visible indexing or iteration of its own, so this is the only way to read
 /// a specific header from a script. Returns `()` when the header is absent.
+#[cfg(feature = "rhai")]
+#[cfg_attr(docsrs, doc(cfg(feature = "rhai")))]
 #[allow(clippy::needless_pass_by_value)] // signature imposée par l'API Rhai (vyvil-core.sdd)
 pub fn headers_get(headers: Vec<(String, String)>, name: String) -> Dynamic {
     headers
@@ -1221,6 +1250,8 @@ pub fn headers_get(headers: Vec<(String, String)>, name: String) -> Dynamic {
 }
 
 /// Case-insensitive presence check for a response header by name. See [`headers_get`].
+#[cfg(feature = "rhai")]
+#[cfg_attr(docsrs, doc(cfg(feature = "rhai")))]
 #[must_use]
 #[allow(clippy::needless_pass_by_value)] // signature imposée par l'API Rhai (vyvil-core.sdd)
 pub fn headers_has(headers: Vec<(String, String)>, name: String) -> bool {
@@ -1252,11 +1283,13 @@ pub fn json_equal(observed: &Value, wanted: &Value) -> bool {
 
 /// Converts a Rhai value into a [`Value`] for the comparators; a value that cannot be
 /// serialized (a function pointer, for instance) is a Rhai error, never a panic.
+#[cfg(feature = "rhai")]
 fn dynamic_to_json(value: &Dynamic) -> RhaiRes<Value> {
     rhai::serde::from_dynamic(value)
 }
 
 /// Script face of [`json_subset`].
+#[cfg(feature = "rhai")]
 #[allow(clippy::needless_pass_by_value)] // signature imposée par l'API Rhai (vyvil-core.sdd)
 fn json_subset_rhai(observed: Dynamic, wanted: Dynamic) -> RhaiRes<bool> {
     Ok(json_subset(
@@ -1266,6 +1299,7 @@ fn json_subset_rhai(observed: Dynamic, wanted: Dynamic) -> RhaiRes<bool> {
 }
 
 /// Script face of [`json_equal`].
+#[cfg(feature = "rhai")]
 #[allow(clippy::needless_pass_by_value)] // signature imposée par l'API Rhai (vyvil-core.sdd)
 fn json_equal_rhai(observed: Dynamic, wanted: Dynamic) -> RhaiRes<bool> {
     Ok(json_equal(
@@ -1286,6 +1320,8 @@ fn json_equal_rhai(observed: Dynamic, wanted: Dynamic) -> RhaiRes<bool> {
 /// auth header, a client builder failure or a non-success status (`HTTP-GET-YAML-001`),
 /// [`Error::ReqwestError`] on request/body-read failure, and [`Error::YamlError`] /
 /// [`Error::SerializationError`] when the body is not valid YAML/JSON.
+#[cfg(feature = "rhai")]
+#[cfg_attr(docsrs, doc(cfg(feature = "rhai")))]
 pub fn http_get_yaml(url: String, auth_type: String, credential: String) -> RhaiRes<Dynamic> {
     crate::rt::block_on(async move {
         let mut headers = reqwest::header::HeaderMap::new();
@@ -1348,6 +1384,8 @@ pub fn http_get_yaml(url: String, auth_type: String, credential: String) -> Rhai
 /// directly on the engine — no intermediate global module.
 ///
 /// Module twin: [`http_module`] — same single `http_fns` list, same semantics.
+#[cfg(feature = "rhai")]
+#[cfg_attr(docsrs, doc(cfg(feature = "rhai")))]
 pub fn http_rhai_register(engine: &mut Engine) {
     http_fns(&mut Target::Engine(engine));
 }
@@ -1356,6 +1394,8 @@ pub fn http_rhai_register(engine: &mut Engine) {
 /// functions, under the global namespace of a fresh [`Module`], registrable by
 /// [`Engine::register_static_module`] under the name the consumer picks. A twin that
 /// drifts from its registrar is a defect: both share the single `http_fns` list.
+#[cfg(feature = "rhai")]
+#[cfg_attr(docsrs, doc(cfg(feature = "rhai")))]
 #[must_use]
 pub fn http_module() -> Module {
     let mut module = Module::new();
@@ -1366,6 +1406,7 @@ pub fn http_module() -> Module {
 /// The `http` group defined once (motif double cible): the custom type name, then
 /// each entry is a name, its function, its parameter names and its `///` comment
 /// (both under `metadata` only).
+#[cfg(feature = "rhai")]
 #[allow(clippy::too_many_lines)] // trente entrées du Must de ./http.sdd en une seule liste, forme du motif (#19/#20).
 fn http_fns(target: &mut Target<'_>) {
     register_type_at::<RestClient>(target, "RestClient");
@@ -1637,15 +1678,19 @@ fn http_fns(target: &mut Target<'_>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        io::{Read, Write},
-        net::TcpListener,
-    };
+    use std::{io::Read, net::TcpListener};
+    // `Write` (write_all/flush) n'est servi que par le serveur au corps tronqué, verrou
+    // de la face script : hors `rhai` ce serveur n'est pas compilé (http.sdd, issue #78).
+    #[cfg(feature = "rhai")] use std::io::Write;
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
-        matchers::{header, method, path},
+        matchers::{method, path},
     };
+    // `header` n'est servi que par les verrous script gatés `rhai` (auth de `http_get_yaml`).
+    #[cfg(feature = "rhai")] use wiremock::matchers::header;
 
+    // Face script (rhai_get) : verrou gaté `rhai` (http.sdd, issue #78).
+    #[cfg(feature = "rhai")]
     #[tokio::test(flavor = "multi_thread")]
     async fn rhai_get_on_connection_failure_surfaces_real_cause() {
         // Regression test for a JukeBox `Gitlab` source whose scan silently failed with the
@@ -1670,6 +1715,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "rhai")]
     #[tokio::test(flavor = "multi_thread")]
     async fn test_http_get_yaml_ok() {
         crate::set_client_name(|| "vynil-core-tests".to_string());
@@ -1692,6 +1738,7 @@ mod tests {
 
     /// Code renommé (décision actée) : « SCAN » est un concept de vynil, non de cette crate —
     /// l'erreur porte `HTTP-GET-YAML-001: HTTP {status} for {url}`.
+    #[cfg(feature = "rhai")]
     #[tokio::test(flavor = "multi_thread")]
     async fn test_http_get_yaml_404() {
         crate::set_client_name(|| "vynil-core-tests".to_string());
@@ -1715,6 +1762,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "rhai")]
     #[tokio::test(flavor = "multi_thread")]
     async fn test_http_get_yaml_bearer() {
         crate::set_client_name(|| "vynil-core-tests".to_string());
@@ -1734,6 +1782,7 @@ mod tests {
         assert!(result.is_ok(), "expected Ok, got {result:?}");
     }
 
+    #[cfg(feature = "rhai")]
     #[tokio::test(flavor = "multi_thread")]
     async fn test_http_get_yaml_basic() {
         crate::set_client_name(|| "vynil-core-tests".to_string());
@@ -1753,6 +1802,7 @@ mod tests {
         assert!(result.is_ok(), "expected Ok, got {result:?}");
     }
 
+    #[cfg(feature = "rhai")]
     #[test]
     fn test_headers_get_finds_value_case_insensitively() {
         let headers = vec![("X-Total-Pages".to_string(), "3".to_string())];
@@ -1760,6 +1810,7 @@ mod tests {
         assert_eq!(found.into_string().unwrap(), "3");
     }
 
+    #[cfg(feature = "rhai")]
     #[test]
     fn test_headers_get_missing_returns_unit() {
         let headers = vec![("content-type".to_string(), "application/json".to_string())];
@@ -1770,6 +1821,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "rhai")]
     #[test]
     fn test_headers_has_case_insensitive() {
         let headers = vec![("X-Total-Pages".to_string(), "3".to_string())];
@@ -1978,7 +2030,9 @@ mod tests {
 
     // Scenario « post_form encode et ne saute que le Content-Type exact » (given minuscule) :
     // `content-type` en minuscules SAUTÉ de même — un seul Content-Type sur la requête, le form
-    // posé par reqwest, corps urlencoded `a=1`.
+    // posé par reqwest, corps urlencoded `a=1`. Écrit sur la face Rust `http_post_form` (le
+    // saut contracté vit là) : `rhai_post_form` n'était qu'un construit de valeur rhai pour
+    // ce verrou — assertions inchangées (http.sdd, issue #78).
     #[tokio::test(flavor = "multi_thread")]
     async fn post_form_skips_content_type_case_insensitively() {
         crate::set_client_name(|| "vynil-core-tests".to_string());
@@ -1990,9 +2044,9 @@ mod tests {
             .await;
         let mut client = RestClient::new(server.uri().as_str());
         client.add_header("content-type", "text/xml");
-        let mut form = Map::new();
-        form.insert("a".into(), Dynamic::from(1));
-        client.rhai_post_form("f".to_string(), form).expect("200 attendu");
+        client
+            .http_post_form("f", &[("a".to_string(), "1".to_string())])
+            .expect("200 attendu");
         let received = server.received_requests().await.unwrap();
         let values: Vec<&str> = received[0]
             .headers
@@ -2113,6 +2167,7 @@ JI/2Ub72WWBi1OfE3agVbrU/sewOI4hlz7Sq5O1ccQ==
     // la forme `unwrap_or(json!({}))` est écartée). (Le sous-assert « en-tête non-UTF-8 en
     // chaîne vide » n'est pas verrouillable ici : @wiremock 0.6 ne sert pas de valeur d'en-tête
     // invalide en UTF-8 — le Scenario le conditionne lui-même, repli consigné au rapport.)
+    #[cfg(feature = "rhai")]
     #[tokio::test(flavor = "multi_thread")]
     async fn rhai_get_serves_404_non_json_as_ok_map() {
         crate::set_client_name(|| "vynil-core-tests".to_string());
@@ -2154,6 +2209,7 @@ JI/2Ub72WWBi1OfE3agVbrU/sewOI4hlz7Sq5O1ccQ==
     // Référence du Scenario « `json` = `#{}` » côté SCRIPT : le repli est une map indexable
     // vide (`type_of` = "Map"), pas un Value opaque — un script qui fait `r.json.cle` ou
     // `r.json.len()` ne doit jamais broncher sur le repli.
+    #[cfg(feature = "rhai")]
     #[tokio::test(flavor = "multi_thread")]
     async fn script_json_fallback_is_an_empty_indexable_map() {
         crate::set_client_name(|| "vynil-core-tests".to_string());
@@ -2182,6 +2238,7 @@ JI/2Ub72WWBi1OfE3agVbrU/sewOI4hlz7Sq5O1ccQ==
     // Décompte exhaustif du `Must` amendé : les SEPT `rhai_*` qui rendent une clé `json`
     // (get, patch, put, post, post_form, delete, delete_with_body — `rhai_head` n'en rend
     // aucune) partagent le même repli de VRAIE map rhai vide sur corps non-JSON.
+    #[cfg(feature = "rhai")]
     #[tokio::test(flavor = "multi_thread")]
     async fn all_seven_rhai_json_fallbacks_are_true_empty_maps() {
         crate::set_client_name(|| "vynil-core-tests".to_string());
@@ -2246,6 +2303,7 @@ JI/2Ub72WWBi1OfE3agVbrU/sewOI4hlz7Sq5O1ccQ==
 
     // « statut jamais erreur » figé aussi sur un verbe à corps : un 500 rend `Ok(map)`, pas
     // d'erreur (seule l'erreur transport ou la lecture de corps échoue — `Must not`).
+    #[cfg(feature = "rhai")]
     #[tokio::test(flavor = "multi_thread")]
     async fn rhai_post_serves_500_as_ok_map() {
         crate::set_client_name(|| "vynil-core-tests".to_string());
@@ -2275,6 +2333,7 @@ JI/2Ub72WWBi1OfE3agVbrU/sewOI4hlz7Sq5O1ccQ==
     // Un serveur brut annonce `content-length: 100` et coupe le corps à 5 octets : `send` passe,
     // la lecture rate. Multi-thread : les deux ponts partagent le runtime vivant (limite hors
     // runtime consignée plus haut).
+    #[cfg(feature = "rhai")]
     #[tokio::test(flavor = "multi_thread")]
     async fn rhai_get_body_read_failure_is_error_only() {
         crate::set_client_name(|| "vynil-core-tests".to_string());
@@ -2292,6 +2351,7 @@ JI/2Ub72WWBi1OfE3agVbrU/sewOI4hlz7Sq5O1ccQ==
     // Must (décision actée) : « une valeur composite (map, tableau) refusée en
     // `Error::Other` `form field '<clé>' must be a scalar` » — avant toute connexion (le port
     // fermé ne doit pas rendre une erreur de transport à la place).
+    #[cfg(feature = "rhai")]
     #[test]
     fn rhai_post_form_rejects_composite_values_before_connecting() {
         crate::set_client_name(|| "vynil-core-tests".to_string());
@@ -2374,6 +2434,7 @@ JI/2Ub72WWBi1OfE3agVbrU/sewOI4hlz7Sq5O1ccQ==
 
     // Scenario « http_get_yaml parle bearer, basic, et scanne » (given capitalisé) :
     // `Basic` / `BEARER` en n'importe quelle casse posent l'en-tête `Authorization`.
+    #[cfg(feature = "rhai")]
     #[tokio::test(flavor = "multi_thread")]
     async fn test_http_get_yaml_auth_type_is_case_insensitive() {
         crate::set_client_name(|| "vynil-core-tests".to_string());
@@ -2412,6 +2473,7 @@ JI/2Ub72WWBi1OfE3agVbrU/sewOI4hlz7Sq5O1ccQ==
 
     // Must (décision actée) : « toute autre valeur → `Error::Other` `unknown auth_type '<v>'`
     // (plus de requête anonyme silencieuse) » — avant toute connexion.
+    #[cfg(feature = "rhai")]
     #[tokio::test(flavor = "multi_thread")]
     async fn test_http_get_yaml_unknown_auth_type_rejected_before_connecting() {
         crate::set_client_name(|| "vynil-core-tests".to_string());
@@ -2440,6 +2502,7 @@ JI/2Ub72WWBi1OfE3agVbrU/sewOI4hlz7Sq5O1ccQ==
 
     // Scenario (« l'UA capturé est get_client_name ») : le client tout neuf de la libre envoie
     // le nom client en User-Agent, comme `RestClient::get_client`.
+    #[cfg(feature = "rhai")]
     #[tokio::test(flavor = "multi_thread")]
     async fn test_http_get_yaml_sends_client_name_as_user_agent() {
         crate::set_client_name(|| "vynil-core-tests".to_string());
@@ -2620,6 +2683,7 @@ JI/2Ub72WWBi1OfE3agVbrU/sewOI4hlz7Sq5O1ccQ==
 
     // Scenario « json_subset ignore les clés en plus, json_equal non » : les mêmes verdicts
     // sortent du script, et un pointeur de fonction en argument est une erreur, sans panique.
+    #[cfg(feature = "rhai")]
     #[test]
     fn json_subset_et_json_equal_verdicts_script() {
         let mut engine = Engine::new();
@@ -2793,6 +2857,7 @@ JI/2Ub72WWBi1OfE3agVbrU/sewOI4hlz7Sq5O1ccQ==
 
     // Scenario « les quatre verbes… » / « le registre des 29 noms » : l'alias `http_head` est
     // enregistré, jumeau de `head`, et rend la map {code, headers} SEULE.
+    #[cfg(feature = "rhai")]
     #[tokio::test(flavor = "multi_thread")]
     async fn http_head_script_alias_is_registered_and_mute() {
         crate::set_client_name(|| "vynil-core-tests".to_string());
@@ -2833,6 +2898,7 @@ JI/2Ub72WWBi1OfE3agVbrU/sewOI4hlz7Sq5O1ccQ==
 
     // Scenario « le registre des 29 noms » (second given) : `header_head`, `body_get`,
     // `json_get`, `obj_read`, `add_header_json_content` restent TOUS inconnus en script.
+    #[cfg(feature = "rhai")]
     #[test]
     fn private_rust_faces_stay_unknown_in_script() {
         crate::set_client_name(|| "vynil-core-tests".to_string());
@@ -2859,6 +2925,7 @@ JI/2Ub72WWBi1OfE3agVbrU/sewOI4hlz7Sq5O1ccQ==
     // Serveur HTTP brut qui répond UNE requête avec un corps tronqué : `content-length: 100`
     // annoncé, 5 octets émis, connexion fermée après vidange — `send` passe, `text()` rate
     // (fin prématurée). Seule la face `rhai_*` lit le corps.
+    #[cfg(feature = "rhai")]
     fn truncated_body_server() -> std::net::SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("local_addr");
@@ -3201,6 +3268,7 @@ A0zCL3skArjVYr5LPVfE+c95+9LM7MYw/YorcueAuaBFiorX0F6kiX6A3Z+QD9kG
     // Scenario « http_get_yaml parle bearer, basic, et scanne » (given 404) :
     // l'erreur porte EN ENTIER `HTTP-GET-YAML-001: HTTP 404 Not Found for <url>` —
     // le verrou existant ne figeait que le code du label.
+    #[cfg(feature = "rhai")]
     #[tokio::test(flavor = "multi_thread")]
     async fn test_http_get_yaml_404_carries_the_full_message() {
         crate::set_client_name(|| "vynil-core-tests".to_string());
@@ -3228,6 +3296,7 @@ A0zCL3skArjVYr5LPVfE+c95+9LM7MYw/YorcueAuaBFiorX0F6kiX6A3Z+QD9kG
     // `Err` du repli), le bras valide : un corps JSON VALIDE servi par @wiremock
     // passe `serde_json::from_str::<Dynamic>` en @rhai::Dynamic NATIF — `type_of`
     // rend "map", l'indexation script (`r.json.a`, `r.json.nested.b`) fonctionne.
+    #[cfg(feature = "rhai")]
     #[tokio::test(flavor = "multi_thread")]
     async fn script_json_valid_body_is_a_native_indexable_map() {
         crate::set_client_name(|| "vynil-core-tests".to_string());
@@ -3268,6 +3337,39 @@ A0zCL3skArjVYr5LPVfE+c95+9LM7MYw/YorcueAuaBFiorX0F6kiX6A3Z+QD9kG
             "`type_of` rend map, `r.json.a` et le sous-objet s'indexent nativement : {joined:?}"
         );
     }
+
+    // ── Scenario « noyau sans rhai (http) » (http.sdd, issue #78) ──
+    // Verrou de compilation joué sur la porte `--no-default-features --features http` :
+    // le noyau Rust (RestClient, en-têtes portés par une BTreeMap triée, comparateurs JSON
+    // purs) vit SANS `rhai` — si l'une de ces faces passait un jour derrière `rhai`, ce
+    // test ne compilerait plus sur cette porte (même motif que `scenario_api_rust_vivante_
+    // sans_la_feature_rhai` de ./chrono.rs et le verrou de ./key.rs). Les clauses « rhai
+    // absent du graphe » (`cargo tree -i rhai` sous la même porte) et « avec `http` +
+    // `rhai` la face script existe sous les mêmes chemins » (verrous script gatés `rhai`
+    // de ce fichier) sont jouées par la batterie de features.
+    #[cfg(not(feature = "rhai"))]
+    #[test]
+    fn scenario_noyau_sans_rhai_le_coeur_rust_vit() {
+        let mut client = RestClient::new("http://127.0.0.1:1");
+        client.add_header("X-Total", "3");
+        client.add_header("Accept", "application/json");
+        client.add_header("x-total", "4");
+        let keys: Vec<&str> = client.headers.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            vec!["Accept", "x-total"],
+            "en-têtes portés par une BTreeMap : clés triées (même ordre d'envoi qu'avec \
+             l'ancienne rhai::Map) et remplacement insensible à la casse de la clé reposée"
+        );
+        assert_eq!(
+            client.headers.get("x-total").map(String::as_str),
+            Some("4"),
+            "la dernière valeur gagne"
+        );
+        let observed = json!({"a": 1, "b": {"c": 2}});
+        assert!(json_subset(&observed, &json!({"a": 1})));
+        assert!(json_equal(&observed, &observed));
+    }
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -3279,13 +3381,14 @@ A0zCL3skArjVYr5LPVfE+c95+9LM7MYw/YorcueAuaBFiorX0F6kiX6A3Z+QD9kG
 
 /// SCELLAGE « Jumeau module et documentation » (http.sdd, issues #19 et #20) —
 /// Scenario « `http_module` équivaut à `http_rhai_register` » et « fonctions
-/// documentées sous metadata (http) ». Le jumeau porte `http` (qui implique
-/// `rhai`, ./Cargo.toml) : les deux verrous ne demandent donc que cette porte.
+/// documentées sous metadata (http) ». Le jumeau porte `http` + `rhai` (la face
+/// script n'existe que sous ces deux features, issue #78) : les deux verrous
+/// demandent donc cette porte.
 /// Motif du pilote de ./engine.rs : une seule liste `http_fns`, appliquée à
 /// l'engine (fonctions DIRECTEMENT en namespace global, jamais dans un module
 /// global intermédiaire) ou au module jumeau enregistré par
 /// `register_static_module` sous `m`.
-#[cfg(all(test, feature = "http"))]
+#[cfg(all(test, feature = "http", feature = "rhai"))]
 mod jumeau_module_http {
     use crate::http::{http_module, http_rhai_register};
     use rhai::Engine;
@@ -4037,7 +4140,8 @@ mod signatures_documentees {
 // l'enregistreur, 22 dans le jumeau. Engine seulement : les 8 alias `http_*` et
 // `new_http_client`. Libres (qualifiées) : `new_client`, `get_yaml`, `headers_get`,
 // `headers_has`, `json_subset`, `json_equal`. Les autres sont des méthodes (globales).
-#[cfg(all(test, feature = "http"))]
+// Face script : gatée `rhai` avec le reste (issue #78).
+#[cfg(all(test, feature = "http", feature = "rhai"))]
 mod table_noms_courts {
     use super::*;
     use std::collections::BTreeSet;
