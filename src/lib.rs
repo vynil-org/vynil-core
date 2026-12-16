@@ -31,7 +31,7 @@
 //! | `prometheus` | ❌ | Read connector for Prometheus-compatible APIs: the Rust core (`prometheus::PrometheusClient`, `prometheus::SeriesResult`) stands under `prometheus` alone; the Rhai face (`prometheus::prometheus_module`, the `to_rhai_map` conversions, `prometheus_mock::prometheus_mock_module`) needs `rhai` too. Implies `query_client` |
 //! | `loki` | ❌ | Read connector for Loki: the Rust core (`loki::LokiClient`, `loki::LogsResult`, `loki::Direction`) stands under `loki` alone; the Rhai face (`loki::loki_module`, the `to_rhai_map` conversions, `loki_mock::loki_mock_module`) needs `rhai` too. Same principle as `prometheus`, no shared code with it. Implies `query_client` |
 //! | `diag` | ❌ | Read client of the vynil instances diagnostic API (`diag::DiagClient`, `diag::bearer_client`, host module `diag::diag_module` + `diag_mock`): the host provides the identity (the `kube::Client`), the script only queries; GET-only, bounded streaming reads, typed errors with stable codes. Implies `rt`; the host module `diag::diag_module` and the double `diag_mock` need `rhai` too — the Rust core (`diag::DiagClient`, `diag::bearer_client`) does not |
-//! | `feeds` | ❌ | RSS/Atom feed reading (`feeds::feed_read` / `feeds::feed_poll` + `feeds_mock`, feed-rs based; async Rust client `feeds::FeedClient`). Implies `http`, `rt` and `rhai` |
+//! | `feeds` | ❌ | RSS/Atom feed reading: the Rust core (`feeds::feed_read` / `feeds::feed_poll`, `feeds::FeedEntry` / `FeedCursor`, feed-rs based; async Rust client `feeds::FeedClient`) stands under `feeds` alone; the Rhai face (`feeds::feeds_rhai_register`, `feeds::feeds_module`, the `to_rhai_map` / `from_map` conversions, `feeds_mock::feeds_mock_module`) needs `rhai` too. Implies `http` and `rt`, not `rhai` — pure Rust (issue #78) |
 //!
 //! ```toml
 //! # default: Rhai + Handlebars + HTTP + crypto
@@ -533,15 +533,18 @@ pub mod diag_mock;
 
 #[cfg(feature = "feeds")]
 #[cfg_attr(docsrs, doc(cfg(feature = "feeds")))]
-/// RSS/Atom feed reader ([`feeds::feed_read`] stateless, [`feeds::feed_poll`] with an opaque
-/// versioned cursor; feature `feeds`, issue #56): a protocol client that knows nothing of the
-/// caller's data model — fetch goes through [`http::RestClient`], parsing through `feed-rs`.
-/// Rust callers get the async client [`feeds::FeedClient`] on the same parser.
+/// RSS/Atom feed reader: the Rust core ([`feeds::feed_read`] stateless, [`feeds::feed_poll`]
+/// with an opaque versioned cursor, the async client [`feeds::FeedClient`]) stands under
+/// `feeds` alone; the Rhai face (the registrar `feeds::feeds_rhai_register` and the twin
+/// `feeds::feeds_module`, compiled under `feeds` AND `rhai` only, issue #78) exposes the same
+/// semantics as script functions. Fetch goes through [`http::RestClient`], parsing through
+/// `feed-rs`; the module knows nothing of the caller's data model (feature `feeds`, issue #56).
 pub mod feeds;
-#[cfg(feature = "feeds")]
-#[cfg_attr(docsrs, doc(cfg(feature = "feeds")))]
+#[cfg(all(feature = "feeds", feature = "rhai"))]
+#[cfg_attr(docsrs, doc(cfg(all(feature = "feeds", feature = "rhai"))))]
 /// Fixture-driven double of the `feeds` module ([`feeds_mock::feeds_mock_module`]): same function
-/// names, simulated ETag / Last-Modified, no network and no `tokio`.
+/// names, simulated ETag / Last-Modified, no network and no `tokio`. Needs `feeds` AND `rhai` —
+/// a Rhai-only test double; the Rust core of `feeds` stands alone under `feeds` only.
 pub mod feeds_mock;
 
 #[cfg(feature = "http")]

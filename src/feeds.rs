@@ -21,22 +21,28 @@
 //! `304`) is an [`Error::MethodFailed`].
 //!
 //! Nothing is auto-wired into `Script::new_bare` — the network is never auto-wired
-//! (`feeds.sdd`, `engine.sdd`); call [`crate::feeds::feeds_rhai_register`] or register
-//! [`crate::feeds::feeds_module`].
+//! (`feeds.sdd`, `engine.sdd`); call `crate::feeds::feeds_rhai_register` or register
+//! `crate::feeds::feeds_module` (issue #78: the Rust core — [`crate::feeds::FeedClient`],
+//! [`crate::feeds::feed_read`], [`crate::feeds::feed_poll`] — stands under `feeds` alone, the
+//! Rhai face needs `feeds` AND `rhai`).
 
-use std::{collections::HashSet, sync::Arc};
+use std::collections::HashSet;
+
+#[cfg(feature = "rhai")] use std::sync::Arc;
 
 use feed_rs::{model::Entry as RsEntry, parser};
+#[cfg(feature = "rhai")]
 use rhai::{Array, Dynamic, Engine, ImmutableString, Map, Module};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tracing::warn;
 
+use crate::{Error, http::RestClient};
+#[cfg(feature = "rhai")]
 use crate::{
-    Error, RhaiRes,
+    RhaiRes,
     chrono::DateTimeHandler,
     engine::{Target, register_free_at},
-    http::RestClient,
     rhai_err, rhai_err_str,
 };
 
@@ -70,6 +76,8 @@ pub struct FeedEntry {
 impl FeedEntry {
     /// The entry as a script `map`: `{ guid, url, title, published, updated, content, source }`,
     /// absent dates rendering as the unit `()`.
+    #[cfg(feature = "rhai")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "rhai")))]
     #[must_use]
     pub fn to_rhai_map(&self) -> Map {
         let mut map = Map::new();
@@ -129,6 +137,8 @@ impl FeedCursor {
     ///
     /// Returns [`Error::FeedCursor`] (`FEED-002`) on a version other than `1`, a missing `v`,
     /// or any field of an unexpected type.
+    #[cfg(feature = "rhai")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "rhai")))]
     pub fn from_map(map: &Map) -> crate::Result<Self> {
         let bad = |what: &str| Error::FeedCursor(format!("malformed feed cursor: {what}"));
         let version = map
@@ -151,6 +161,8 @@ impl FeedCursor {
     }
 
     /// The cursor as its script `map` form (always all five keys; absent values as the unit `()`).
+    #[cfg(feature = "rhai")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "rhai")))]
     #[must_use]
     pub fn to_rhai_map(&self) -> Map {
         let mut map = Map::new();
@@ -210,6 +222,7 @@ pub(crate) enum Backend {
     /// Real connector: fetch through `RestClient`, bridged by `rt::block_on`.
     Live,
     /// Fixture table of the mock: (url → served body + validators), no network, no `tokio`.
+    #[cfg(feature = "rhai")]
     Fixtures(Arc<Vec<FixtureBody>>),
 }
 
@@ -217,6 +230,7 @@ impl Clone for Backend {
     fn clone(&self) -> Self {
         match self {
             Self::Live => Self::Live,
+            #[cfg(feature = "rhai")]
             Self::Fixtures(pairs) => Self::Fixtures(Arc::clone(pairs)),
         }
     }
@@ -224,6 +238,7 @@ impl Clone for Backend {
 
 /// One fixture served by [`Backend::Fixtures`]: the body served for `url` plus the validators
 /// the double answers conditionals with.
+#[cfg(feature = "rhai")]
 pub(crate) struct FixtureBody {
     pub(crate) url: String,
     pub(crate) body: String,
@@ -312,6 +327,7 @@ async fn fetch_live(
 
 /// The fixture twin of [`fetch_live`]: synchronous, answered from the fixture table, no network
 /// and no `tokio` (a double never calls `block_on`).
+#[cfg(feature = "rhai")]
 fn fetch_fixture(
     fixtures: &[FixtureBody],
     url: &str,
@@ -345,6 +361,7 @@ fn fetch_blocking(
 ) -> crate::Result<Fetch> {
     match backend {
         Backend::Live => crate::rt::block_on(fetch_live(None, url, cursor, conditional)).and_then(|r| r),
+        #[cfg(feature = "rhai")]
         Backend::Fixtures(fixtures) => fetch_fixture(fixtures, url, cursor, conditional),
     }
 }
@@ -532,7 +549,8 @@ pub fn feed_read(url: &str, since: Option<i64>) -> crate::Result<Vec<FeedEntry>>
 /// # Errors
 ///
 /// The [`feed_read`] errors, plus [`Error::FeedCursor`] is impossible here (the cursor is
-/// already typed): malformed cursors fail at [`FeedCursor::from_map`].
+/// already typed): malformed cursors fail at `FeedCursor::from_map` (the script-map face,
+/// `feeds` + `rhai` only).
 pub fn feed_poll(url: &str, cursor: &FeedCursor) -> crate::Result<FeedPollResult> {
     poll_core(&Backend::Live, url, cursor)
 }
@@ -543,24 +561,29 @@ pub fn feed_poll(url: &str, cursor: &FeedCursor) -> crate::Result<FeedPollResult
 // `feeds::poll`), following the Target motif of `engine.rs` (issues #19/#20).
 
 /// `///` comment and parameter names of `feed_read` (one source for both faces).
+#[cfg(feature = "rhai")]
 const FEED_READ_DOC: &[&str] = &[
     "/// Reads the RSS/Atom feed at `url` as an array of entry maps {guid, url, title, published,",
     "/// updated, content, source}, keeping only those dated after `since` ((), i64 UTC",
     "/// milliseconds or DateTimeHandler; an entry with no date at all is kept). Typed failures:",
     "/// FEED-001 (invalid feed), transport errors, non-2xx statuses.",
 ];
+#[cfg(feature = "rhai")]
 const FEED_READ_PARAMS: &[&str] = &["url: string", "since: ()|i64|DateTimeHandler", "array"];
 
 /// `///` comment and parameter names of `feed_poll` (one source for both faces).
+#[cfg(feature = "rhai")]
 const FEED_POLL_DOC: &[&str] = &[
     "/// Polls the feed at `url` with the opaque versioned `cursor` (() on the first pass, the",
     "/// map returned last time after): map {entries, cursor, status} with status \"new\" or",
     "/// \"not_modified\" (a 304 keeps the cursor unchanged). Typed failures: FEED-001, FEED-002.",
 ];
+#[cfg(feature = "rhai")]
 const FEED_POLL_PARAMS: &[&str] = &["url: string", "cursor: ()|map", "map"];
 
 /// The `since` argument of `feed_read`: `()`, i64 UTC milliseconds, or a [`DateTimeHandler`]
 /// read through its UTC instant (same convention as `prometheus.sdd`).
+#[cfg(feature = "rhai")]
 fn parse_since(value: &Dynamic) -> RhaiRes<Option<i64>> {
     if value.is_unit() {
         return Ok(None);
@@ -577,6 +600,7 @@ fn parse_since(value: &Dynamic) -> RhaiRes<Option<i64>> {
 }
 
 /// Script face of the read kernel.
+#[cfg(feature = "rhai")]
 fn read_script(backend: &Backend, url: &str, since: &Dynamic) -> RhaiRes<Array> {
     let since = parse_since(since)?;
     let entries = read_core(backend, url, since).map_err(rhai_err)?;
@@ -588,6 +612,7 @@ fn read_script(backend: &Backend, url: &str, since: &Dynamic) -> RhaiRes<Array> 
 
 /// Script face of the poll kernel: `()` is the empty cursor, a map is parsed by
 /// [`FeedCursor::from_map`], anything else is a typed cursor error.
+#[cfg(feature = "rhai")]
 fn poll_script(backend: &Backend, url: &str, cursor: &Dynamic) -> RhaiRes<Map> {
     let cursor = if cursor.is_unit() {
         FeedCursor::default()
@@ -615,6 +640,7 @@ fn poll_script(backend: &Backend, url: &str, cursor: &Dynamic) -> RhaiRes<Map> {
 /// The `feeds` group defined once (motif double cible): each entry is a name, its function, its
 /// parameter names and its `///` comment (both under `metadata` only), applied to the engine or
 /// the module.
+#[cfg(feature = "rhai")]
 pub(crate) fn feeds_fns(target: &mut Target<'_>, backend: &Backend) {
     let read_backend = backend.clone();
     register_free_at(
@@ -641,6 +667,8 @@ pub(crate) fn feeds_fns(target: &mut Target<'_>, backend: &Backend) {
 /// network is never auto-wired (`feeds.sdd`).
 ///
 /// Module twin: [`feeds_module`] — same single `feeds_fns` list, same semantics.
+#[cfg(feature = "rhai")]
+#[cfg_attr(docsrs, doc(cfg(feature = "rhai")))]
 pub fn feeds_rhai_register(engine: &mut Engine) {
     feeds_fns(&mut Target::Engine(engine), &Backend::Live);
 }
@@ -649,6 +677,8 @@ pub fn feeds_rhai_register(engine: &mut Engine) {
 /// (`feeds::read`, `feeds::poll` when registered under `feeds`), registrable by
 /// [`Engine::register_static_module`]. A twin that drifts from its registrar is a defect: both
 /// share the single `feeds_fns` list.
+#[cfg(feature = "rhai")]
+#[cfg_attr(docsrs, doc(cfg(feature = "rhai")))]
 #[must_use]
 pub fn feeds_module() -> Module {
     let mut module = Module::new();
@@ -717,6 +747,7 @@ impl FeedClient {
 
 /// One optional string field of a cursor map: absent or `()` is `None`, a string is `Some`,
 /// anything else is a malformed-cursor error.
+#[cfg(feature = "rhai")]
 fn optional_string(map: &Map, key: &str, bad: &dyn Fn(&str) -> Error) -> crate::Result<Option<String>> {
     let Some(value) = map.get(key) else {
         return Ok(None);
@@ -732,6 +763,7 @@ fn optional_string(map: &Map, key: &str, bad: &dyn Fn(&str) -> Error) -> crate::
 }
 
 /// One optional i64 field of a cursor map, same rule as [`optional_string`].
+#[cfg(feature = "rhai")]
 fn optional_int(map: &Map, key: &str, bad: &dyn Fn(&str) -> Error) -> crate::Result<Option<i64>> {
     let Some(value) = map.get(key) else {
         return Ok(None);
@@ -747,6 +779,7 @@ fn optional_int(map: &Map, key: &str, bad: &dyn Fn(&str) -> Error) -> crate::Res
 
 /// One string-array field of a cursor map: absent is empty, anything else than an array of
 /// strings is a malformed-cursor error.
+#[cfg(feature = "rhai")]
 fn string_array(map: &Map, key: &str, bad: &dyn Fn(&str) -> Error) -> crate::Result<Vec<String>> {
     let Some(value) = map.get(key) else {
         return Ok(Vec::new());
@@ -769,7 +802,7 @@ mod tests {
     use super::*;
     use crate::set_client_name;
     use httpmock::{MockServer, prelude::GET};
-    use rhai::{Engine, Scope};
+    #[cfg(feature = "rhai")] use rhai::{Engine, Scope};
     use std::{io::Read as _, net::TcpListener};
 
     // ── Fixtures de flux en dur ────────────────────────────────────────────────
@@ -942,6 +975,7 @@ mod tests {
     }
 
     // Navigation des sorties de script côté Rust : Dynamic ne s'indexe pas en Rust.
+    #[cfg(feature = "rhai")]
     fn key(v: &Dynamic, k: &str) -> Dynamic {
         v.clone()
             .cast::<Map>()
@@ -1096,7 +1130,7 @@ mod tests {
     // ══════════════════════════════════════════════════════════════════════
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn scenario_entree_sans_date_gardee_en_rust_et_en_script() {
+    async fn scenario_entree_sans_date_gardee_en_rust() {
         set_name();
         let server = MockServer::start();
         server.mock(|when, then| {
@@ -1115,7 +1149,20 @@ mod tests {
         assert_eq!(kept[0].guid, "g9");
         assert_eq!(kept[0].published, None);
         assert_eq!(kept[0].updated, None);
-        // Face script : le champ de date vaut `()` et les trois formes de `since` sont acceptées.
+    }
+
+    // Même Scenario, face script (issue #78) : le champ de date vaut `()` et les formes de
+    // `since` sont acceptées. Assertions inchangées, gate `rhai` (la face n'existe que là).
+    #[cfg(feature = "rhai")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn scenario_entree_sans_date_gardee_en_script() {
+        set_name();
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/f.xml");
+            then.status(200).body(atom_dated_and_undated());
+        });
+        let url = url_on(&server, "f.xml");
         let mut engine = Engine::new();
         feeds_rhai_register(&mut engine);
         let mut scope = Scope::new();
@@ -1193,6 +1240,9 @@ mod tests {
     // Scenario « curseur de version inconnue »
     // ══════════════════════════════════════════════════════════════════════
 
+    // Gate `rhai` (issue #78) : `FeedCursor::from_map` et le `try` de script sont la face
+    // script — le noyau typé (`feed_poll`) ne voit jamais un map mal formé.
+    #[cfg(feature = "rhai")]
     #[tokio::test(flavor = "multi_thread")]
     async fn scenario_curseur_version_inconnue_refuse_sans_panique() {
         set_name();
@@ -1237,6 +1287,8 @@ mod tests {
     // Scenario « seen est élagué »
     // ══════════════════════════════════════════════════════════════════════
 
+    // Réécrit sans rhai (issue #78) : la map de script ne servait qu'à CONSTRUIRE le curseur —
+    // le noyau Rust porte le même curseur en forme typée, assertion inchangée.
     #[tokio::test(flavor = "multi_thread")]
     async fn scenario_seen_est_elague() {
         set_name();
@@ -1245,16 +1297,12 @@ mod tests {
             when.method(GET).path("/f.xml");
             then.status(200).body(atom_only_g1());
         });
-        let mut engine = Engine::new();
-        feeds_rhai_register(&mut engine);
-        let url = url_on(&server, "f.xml");
-        let out = engine
-            .eval::<Dynamic>(&format!(
-                "feed_poll(\"{url}\", #{{ v: 1, seen: [\"g1\", \"g2\", \"g3\"] }})"
-            ))
-            .expect("rejoué");
-        let seen = key(&key(&out, "cursor"), "seen").into_array().unwrap();
-        let guids: Vec<String> = seen.iter().map(|g| g.clone().into_string().unwrap()).collect();
+        let cursor = FeedCursor {
+            seen: vec!["g1".to_string(), "g2".to_string(), "g3".to_string()],
+            ..FeedCursor::default()
+        };
+        let out = feed_poll(&url_on(&server, "f.xml"), &cursor).expect("rejoué");
+        let guids: Vec<String> = out.cursor.seen.clone();
         assert_eq!(guids, vec!["g1"], "seuls les guid du flux courant survivent");
     }
 
@@ -1338,6 +1386,8 @@ mod tests {
     // Scenario « feeds_module équivaut à feeds_rhai_register »
     // ══════════════════════════════════════════════════════════════════════
 
+    // Gate `rhai` (issue #78) : les deux voies sont la face script.
+    #[cfg(feature = "rhai")]
     #[tokio::test(flavor = "multi_thread")]
     async fn scenario_feeds_module_equivaut_a_feeds_rhai_register() {
         set_name();
@@ -1655,11 +1705,28 @@ mod tests {
         );
         let back: FeedEntry = serde_json::from_value(json).expect("round-trip serde");
         assert_eq!(back, e);
+    }
+
+    // Part script du même contrat (issue #78) : le rendu `to_rhai_map`, gate `rhai`.
+    #[cfg(feature = "rhai")]
+    #[test]
+    fn feed_entry_to_rhai_map_sept_champs() {
+        let e = FeedEntry {
+            guid: "g1".to_string(),
+            url: "http://example.org/1".to_string(),
+            title: "T".to_string(),
+            published: Some(1),
+            updated: None,
+            content: "c".to_string(),
+            source: "http://example.org/f".to_string(),
+        };
         let map = e.to_rhai_map();
         assert_eq!(map.len(), 7, "les sept champs");
         assert!(map["updated"].is_unit(), "None se rend () côté script");
     }
 
+    // Gate `rhai` (issue #78) : `to_rhai_map` / `from_map` sont la face script du curseur.
+    #[cfg(feature = "rhai")]
     #[test]
     fn curseur_rhai_map_roundtrip_opaque() {
         let c = FeedCursor {
