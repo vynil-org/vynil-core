@@ -551,6 +551,8 @@ Tasks:
     ./.github/workflows/workflows.sdd, cochées dans le même commit.
   [x] Livrer `0.11.0` (issue #81, cassant) : ../Cargo.toml, ../Cargo.lock, entrée ../CHANGELOG.md listant
     `Unreachable { cause }`, `BadResponse { status, message }` et `#[non_exhaustive]` sur `DiagError`.
+  [x] Compléter l'entrée `0.11.0` de ../CHANGELOG.md (issue #79) : `K8sContext`, `k8s_module_with`, et le champ
+    privé de `K8sGeneric` (plus de littéral hors crate).
 
 Done when:
   Chaque fichier de `src/` est couvert par une spec revue (`Owns` groupé admis pour les mocks),
