@@ -218,6 +218,8 @@ Tasks:
     à la boucle explicite du job `clippy` de ./test.yml, commentaires à l'état (dont la description de la porte `diag`).
     Le décompte des checks du ruleset `main` (Must, « les 23 checks ») : repris à la clôture, et le
     ruleset est à mettre à jour côté dépôt par le développeur principal.
+  [ ] Issue #78 : les portes `http`, `http,rhai`, `feeds,rhai`, `prometheus,rhai`, `loki,rhai` dans
+    ./.github/workflows/test.yml (matrice `test` et boucle `clippy`).
 
 Scenario: PR sans approbation d'un autre owner
   Given une PR ouverte par l'un des deux owners, checks verts
