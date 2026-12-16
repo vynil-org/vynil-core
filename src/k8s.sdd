@@ -358,8 +358,9 @@ Exposes:
     `new(client: @kube::Client)`, `with_labels(serde_json::Value)`, `with_owner(owner: serde_json::Value,
     namespace: impl Into<String>)`, `resource(name, ns: Option<String>) -> @crate::Result<K8sGeneric>`,
     `raw() -> K8sRaw` ; et `pub fn k8s_module_with(context: K8sContext) -> @rhai::Module`, même liste de
-    fonctions, mêmes noms courts et mêmes sémantiques que @crate::k8s::k8s_module. `K8sGeneric` et `K8sRaw`
-    portent leur contexte dans un champ privé : ils ne se construisent plus par littéral hors de la crate.
+    fonctions, mêmes noms courts et mêmes sémantiques que @crate::k8s::k8s_module. `K8sGeneric`
+    porte son contexte dans un champ privé : il ne se construit plus par littéral hors de la crate. `K8sRaw`
+    garde son champ public `client`, qui suffit à le lier à son contexte.
   @crate::k8s::set_get_client/set_get_labels/set_get_owner/set_get_owner_ns, @crate::k8s::context_is_wired,
     @crate::k8s::update_cache (ré-export @crate::update_cache), @crate::k8s::k8s_rhai_register,
     @crate::k8s::k8s_module,
@@ -484,7 +485,7 @@ Handles:
 
 Tasks:
 
-  [ ] Introduire le contexte interne (issue #79), refactor PUR : plus aucune lecture de statique hors du contexte
+  [x] Introduire le contexte interne (issue #79), refactor PUR : plus aucune lecture de statique hors du contexte
     global, aucun changement de comportement, les tests existants passent SANS modification.
   [ ] Ajouter le contexte à instance, `K8sContext` et `k8s_module_with` (issue #79), selon les `Must` et les
     Scenario « instance ». Jumelles : ../vyvil-core.sdd (CHANGELOG 0.11.0), ../docs.sdd.
