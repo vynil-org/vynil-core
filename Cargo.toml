@@ -136,8 +136,11 @@ loki = ["query_client"]
 diag = ["dep:kube", "dep:k8s-openapi", "rt", "dep:http-body-util", "dep:secrecy"]
 # RSS/Atom feed reader (src/feeds.rs + its mock, issue vynil-org/vynil-core#56): stateless
 # `feed_read` and cursor-based `feed_poll` over feed-rs, fetched through `http::RestClient` and
-# bridged through `rt` (never tokio from a script). Implies `http`, `rt` and `rhai`; off `default`.
-feeds = ["dep:feed-rs", "http", "rt", "rhai"]
+# bridged through `rt` (never tokio from a script). Same split as `prometheus` (issue #78): the
+# Rust core (`FeedClient`, `FeedEntry`, `FeedCursor`, `feed_read`, `feed_poll`) stands under
+# `feeds` alone; the Rhai face (`feeds_rhai_register`, `feeds_module`, the `to_rhai_map` /
+# `from_map` conversions and `feeds_mock`) additionally needs `rhai`; off `default`.
+feeds = ["dep:feed-rs", "http", "rt"]
 
 [dependencies]
 # Features par défaut de rhai CONSERVÉES (dont `ahash/runtime-rng`, seed de hachage tiré à l'exécution) :
