@@ -150,7 +150,6 @@ pub(crate) fn shell_fns(target: &mut Target<'_>) {
 #[cfg(all(test, feature = "shell", feature = "rhai"))]
 mod tests {
     use rhai::Engine;
-    use tracing_subscriber::layer::SubscriberExt as _;
 
     fn engine() -> Engine {
         let mut e = Engine::new();
@@ -315,14 +314,10 @@ mod tests {
     /// `Error: Command had stderr : alerte` suivi de la nouvelle capturée ; avant le
     /// retour, un évènement `tracing::warn` sans message, porteur du seul champ `err`
     /// de ce contenu, a été remis au subscriber ; le stdout `sortie` n'est pas restitué.
-    /// Capture confinée au fil courant via `with_default` (patron de ./engine.rs, jamais
-    /// `set_global_default`).
+    /// Capture par le harnais partagé `crate::test_capture` (confiné au fil courant).
     #[test]
     fn stderr_on_zero_exit_is_a_warned_error_without_stdout() {
-        keep_callsite_interest_shared();
-        let capture = WarnCapture::default();
-        let subscriber = tracing_subscriber::registry::Registry::default().with(capture.clone());
-        let text = tracing::subscriber::with_default(subscriber, || {
+        let (text, events) = crate::test_capture::capture_events(|| {
             script_error_text(&engine(), r#"shell_output("echo sortie && echo alerte >&2")"#)
         });
         assert_eq!(
@@ -333,15 +328,19 @@ mod tests {
             !text.contains("sortie"),
             "the captured stdout must not be returned to the script, got: {text}"
         );
-        let warns: Vec<(String, String)> = capture.warn_fields();
+        let warns: Vec<(&str, &str)> = events
+            .iter()
+            .filter(|event| event.level == tracing::Level::WARN)
+            .map(|event| (event.field, event.value.as_str()))
+            .collect();
         assert!(
             warns
                 .iter()
-                .any(|(field, value)| field == "err" && value.contains("alerte")),
+                .any(|(field, value)| *field == "err" && value.contains("alerte")),
             "a warn event carrying the sole `err` field must have reached the subscriber, got: {warns:?}"
         );
         assert!(
-            !warns.iter().any(|(field, _)| field == "message"),
+            !warns.iter().any(|(field, _)| *field == "message"),
             "`warn!(err)` carries no message, got: {warns:?}"
         );
     }
@@ -464,67 +463,6 @@ mod tests {
             0,
             "a second manual registration must change nothing"
         );
-    }
-
-    // ── Harnais de capture `tracing::warn` (patron de ./engine.rs, élargi aux noms de
-    // champs : le contrat de ./shell.sdd nomme le champ `err`, pas `message`). Retient
-    // (niveau, champ, valeur formatée) de chaque évènement, confiné au fil courant. ──
-    /// Tant qu'un seul dispatcher est enregistré, `tracing-core` calcule l'intérêt d'un callsite
-    /// auprès du seul défaut du fil qui le découvre : un test voisin sans subscriber peut alors
-    /// mettre `warn!(err)` en cache à « jamais » et vider la capture. Deux dispatchers inertes
-    /// vivant aussi longtemps que le processus interdisent ce raccourci, sans rien installer en
-    /// global.
-    fn keep_callsite_interest_shared() {
-        static INERT: std::sync::OnceLock<[tracing::Dispatch; 2]> = std::sync::OnceLock::new();
-        INERT.get_or_init(|| {
-            std::array::from_fn(|_| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()))
-        });
-    }
-
-    #[derive(Clone, Default)]
-    struct WarnCapture(std::sync::Arc<std::sync::Mutex<Vec<(tracing::Level, String, String)>>>);
-
-    impl WarnCapture {
-        /// Champs (nom, valeur formatée) remis au subscriber au niveau WARN.
-        fn warn_fields(&self) -> Vec<(String, String)> {
-            self.0
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|(level, _, _)| *level == tracing::Level::WARN)
-                .map(|(_, field, value)| (field.clone(), value.clone()))
-                .collect()
-        }
-    }
-
-    impl<S: tracing::Subscriber> tracing_subscriber::layer::Layer<S> for WarnCapture {
-        fn on_event(&self, event: &tracing::Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
-            let mut visitor = FieldCollect(std::sync::Mutex::new(Vec::new()));
-            event.record(&mut visitor);
-            let level = *event.metadata().level();
-            let mut sink = self.0.lock().unwrap();
-            for (field, value) in visitor.0.into_inner().unwrap() {
-                sink.push((level, field, value));
-            }
-        }
-    }
-
-    struct FieldCollect(std::sync::Mutex<Vec<(String, String)>>);
-
-    impl tracing::field::Visit for FieldCollect {
-        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-            self.0
-                .lock()
-                .unwrap()
-                .push((field.name().to_string(), value.to_string()));
-        }
-
-        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-            self.0
-                .lock()
-                .unwrap()
-                .push((field.name().to_string(), format!("{value:?}")));
-        }
     }
 
     // ── Jumeau module et documentation (shell.sdd, tâches « Jumeau module et
