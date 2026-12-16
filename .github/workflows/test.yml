@@ -78,7 +78,7 @@ jobs:
           - name: rt
             args: "--no-default-features --features rt"
           # `feeds`, `prometheus` et `loki` (issues #56, #57) : trois portes nommées qui jouent les
-          # verrous de leur module sous leur seule feature (le graphe `http`+`rt`+`rhai` qu'elles
+          # verrous de leur module sous leur seule feature (le graphe `http`+`rt` qu'elles
           # impliquent, sans `default`). `prometheus` et `loki` jouent ensemble les verrous du noyau
           # `query_client`, qui n'a PAS de porte nommée propre (feature interne sans consommateur
           # seule, couverte par `cargo hack --each-feature` ; décision de ./src/query_client.sdd). Ces
@@ -89,6 +89,18 @@ jobs:
             args: "--no-default-features --features prometheus"
           - name: loki
             args: "--no-default-features --features loki"
+          # Issue #78 : `http` et les clients de protocole sans `rhai` (les portes `feeds`,
+          # `prometheus`, `loki` ci-dessus jouent désormais le noyau seul), puis la face script.
+          - name: http
+            args: "--no-default-features --features http"
+          - name: http,rhai
+            args: "--no-default-features --features http,rhai"
+          - name: feeds,rhai
+            args: "--no-default-features --features feeds,rhai"
+          - name: prometheus,rhai
+            args: "--no-default-features --features prometheus,rhai"
+          - name: loki,rhai
+            args: "--no-default-features --features loki,rhai"
           # `diag` (issue #70) : verrous du noyau du client diagnostic sous sa seule feature
           # (graphe `kube`+`rt`, sans `rhai` ni `default`), puis `diag,rhai` pour la face script
           # et le double mock. Les portes nommées ne sont pas déductibles de `--each-feature`,
@@ -192,7 +204,7 @@ jobs:
         run: |
           set -e
           cargo clippy --all-targets -- -D warnings
-          for features in k8s oci s3 k8s,oci,s3 crypto rhai hbs,crypto rhai,shell rhai,fs rhai,password rhai,quantity rt feeds prometheus loki diag diag,rhai; do
+          for features in k8s oci s3 k8s,oci,s3 crypto rhai hbs,crypto rhai,shell rhai,fs rhai,password rhai,quantity rt feeds prometheus loki diag diag,rhai http http,rhai feeds,rhai prometheus,rhai loki,rhai; do
             cargo clippy --no-default-features --features "$features" --all-targets -- -D warnings
           done
           cargo clippy --all-features --all-targets -- -D warnings

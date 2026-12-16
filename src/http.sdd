@@ -18,9 +18,10 @@ Owns:
   ./http_mock.rs
 
 References:
-  ./lib.rs — déclarant : `#[cfg(feature = "http")]` + @cfg_attr docsrs pour `pub mod http;`
-    ET `pub mod http_mock;` (lignes 339-346) — le mock est livré dans la lib à chaque build
-    avec `http`, il n'est gated NI par `test` NI par une feature de mock. Variantes @Error
+  ./lib.rs — déclarant : `#[cfg(feature = "http")]` + @cfg_attr docsrs pour `pub mod http;`,
+    `#[cfg(all(feature = "http", feature = "rhai"))]` pour `pub mod http_mock;` — le mock est livré
+    dans la lib à chaque build avec `http` + `rhai`, il n'est gated NI par `test` NI par une feature
+    de mock. Variantes @Error
     consommées : @variant-Error::ReqwestError SEULE variante gated `http` (lignes 144-148,
     @core::convert::From de @reqwest::Error, affichage `Reqwest error: {0}`), et trois variantes
     NON gated créées presque uniquement ici : @variant-Error::JsonError d'affichage
@@ -69,10 +70,11 @@ Must:
     chemins, signatures et comportement sont inchangés.
   Les en-têtes de @crate::http::RestClient sont portés par une `BTreeMap<String, String>` privée : même ordre
     d'envoi (clés triées) et même remplacement d'une clé reposée qu'avec l'ancienne @rhai::Map.
-  N'exister tous deux que sous la porte `http`, avec @cfg_attr docsrs, `http` inclus dans
-    `default` (./Cargo.toml 50, ./lib.rs 339-346) — le mock est compilé pour tout le monde.
+  N'exister que sous la porte `http` (./http_mock.rs : `http` + `rhai`), avec @cfg_attr docsrs,
+    `http` et `rhai` inclus dans `default` (./Cargo.toml, ./lib.rs) — le mock est compilé pour tout
+    consommateur en features par défaut.
   Construire @crate::http::RestClient (`#[derive(Clone, Debug)]`, cinq champs PRIVÉS :
-    `baseurl`, `headers` en @rhai::Map, `server_ca`/`client_key`/`client_cert` en
+    `baseurl`, `headers` en `BTreeMap<String, String>`, `server_ca`/`client_key`/`client_cert` en
     @std::option::Option<@std::string::String>) par @crate::http::RestClient::new (`#[must_use]`
     ligne 76) ; `baseurl` (chaînable) + @crate::http::RestClient::baseurl_rhai (void Rhai) et
     @crate::http::RestClient::headers_reset (chaînable, vide la map) +
@@ -85,7 +87,7 @@ Must:
     tout nom déjà présent SANS TENIR COMPTE DE LA CASSE est remplacé, la dernière valeur et la
     dernière casse gagnent (décision actée : un en-tête HTTP est insensible à la casse) ; la
     rustdoc est corrigée (« la dernière valeur gagne », le multivoque n'est pas supporté, la
-    map @rhai étant à clé unique) ; @crate::http::RestClient::add_header_rhai = wrapper void
+    map étant à clé unique) ; @crate::http::RestClient::add_header_rhai = wrapper void
     de deux chaînes ; aucun nom d'en-tête validé.
   Rendre idempotents @crate::http::RestClient::add_header_json_content et
     @crate::http::RestClient::add_header_json_accept sur la présence de `Content-Type` /
@@ -303,7 +305,8 @@ Depends on:
 
 Exposes:
   @crate::http::RestClient — `#[derive(Clone, Debug)] pub struct` cinq champs PRIVÉS, porte
-    `http` ; en Rhai le type `"RestClient"` côté vrai ET côté mock (mêmes noms littéraux).
+    `http` (tout ce qui suit et touche @rhai — `*_rhai`, `rhai_*`, `headers_get`/`headers_has`,
+    `http_get_yaml`, enregistreurs, modules et mock — demande `http` + `rhai`) ; en Rhai le type `"RestClient"` côté vrai ET côté mock (mêmes noms littéraux).
   Constructeurs/builders publics : @crate::http::RestClient::new (`#[must_use]`),
     @crate::http::RestClient::baseurl/@crate::http::RestClient::baseurl_rhai,
     @crate::http::RestClient::headers_reset/@crate::http::RestClient::headers_reset_rhai,
@@ -343,7 +346,7 @@ Exposes:
   @crate::http_mock::httpmock_rhai_register — `pub fn(engine, mocks)` ; enregistreur du double.
   @crate::http_mock::httpmock_module — `#[must_use] pub fn(mocks: @std::vec::Vec de
     @crate::http_mock::HttpMockItem) -> @rhai::Module`, jumeau du précédent, nom de namespace `http`.
-  @crate::http::http_module — `#[must_use] pub fn() -> @rhai::Module`, porte `http`, jumeau de
+  @crate::http::http_module — `#[must_use] pub fn() -> @rhai::Module`, porte `http` + `rhai`, jumeau de
     @crate::http::http_rhai_register (règle des jumeaux de ../vyvil-core.sdd, issue vynil-org/vynil-core#19) :
     même comportement, enregistrable par @rhai::Engine::register_static_module sous le nom `http` ;
     décision du 2026-11-06 (règle des noms de ../vyvil-core.sdd) : la liste des fonctions libres prend des noms courts, qualifiés seulement (`http::new_client`,
@@ -591,7 +594,7 @@ Tasks:
     Reprendre `Exposes` et `Purpose` à la clôture.
   [x] Remplacer le harnais local de capture `tracing` de ./http.rs par @crate::test_capture (issue #80) : mêmes
     assertions, plus aucun appel direct à `with_default`. Voir ./test_capture.sdd.
-  [ ] Découpler de `rhai` (issue #78) selon le premier `Must` : tests d'abord, les tests de script gatés
+  [x] Découpler de `rhai` (issue #78) selon le premier `Must` : tests d'abord, les tests de script gatés
     sur `rhai`, le noyau testé sans lui. Jumelles : ../vyvil-core.sdd, ./lib.sdd, ../tooling.sdd.
 
 Scenario: http par défaut mais jamais auto-wired

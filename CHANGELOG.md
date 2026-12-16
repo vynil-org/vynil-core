@@ -5,7 +5,9 @@ may break the public API, and every breaking change is listed explicitly.
 
 ## 0.11.0
 
-A breaking release: the `diag` errors (#81) and, for Rust code building or destructuring `K8sGeneric`, `k8s` (#79).
+A breaking release: the `diag` errors (#81), `k8s` for Rust code building or destructuring
+`K8sGeneric` (#79), and the features `http`, `prometheus`, `loki` and `feeds` no longer implying
+`rhai` (#78).
 
 ### Added
 
@@ -16,6 +18,11 @@ A breaking release: the `diag` errors (#81) and, for Rust code building or destr
 
 ### Breaking
 
+- `http`, `query_client`, `prometheus`, `loki` and `feeds` no longer imply `rhai`: their Rust clients
+  build without the script engine. **A consumer with `default-features = false` that uses their script
+  face (modules, registrars, `rhai_*` methods, mocks), or got `engine::Script` and the other Rhai
+  bindings only through one of these features, must now enable `rhai` as well.** Nothing changes
+  with the default features.
 - `k8s::K8sGeneric` carries its context in a private field: it can no longer be built with a struct
   literal, nor exhaustively destructured, outside the crate.
 
