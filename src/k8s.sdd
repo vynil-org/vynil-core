@@ -22,6 +22,9 @@ Purpose:
     insensible et pluriel, `list` figé au snapshot de construction, `get_meta` renvoyant l'objet
     complet, `exist` toujours vrai, `created` recevant une vue fusionnée que `patch` ne remplit
     jamais.
+  À côté de ce contexte global, un contexte À CLIENT FOURNI PAR L'HÔTE (@crate::k8s::K8sContext,
+    @crate::k8s::k8s_module_with, issue #79) sert la même implémentation sous une autre identité ou un autre
+    cluster, sans provider ni statique.
 
 Owns:
   ./k8s.rs
@@ -286,6 +289,26 @@ Must:
   Maintenir le harnais : aucun `unwrap`/`expect` de production hors les deux @expect_used
     documentés (§Must LazyLock) + les tests ; les `unwrap_or` contractés ci-dessus
     (`uid`, `timeout_duration`, conditions unwrap_or(0)/false) sont des replis, pas des panic.
+  Offrir une entrée à CLIENT FOURNI PAR L'HÔTE (issue vynil-org/vynil-core#79) à côté de l'entrée globale, sur
+    UNE SEULE implémentation : tout le code du module lit un contexte (client, client brut, cache de discovery,
+    labels, owner) et ne lit plus lui-même aucun statique. Le contexte est soit GLOBAL (les statiques et
+    providers d'aujourd'hui, résolus aussi tardivement qu'aujourd'hui : mêmes paniques, mêmes instants), soit
+    À INSTANCE (@crate::k8s::K8sContext). Les entrées existantes (`k8s_rhai_register`, `k8s_module`,
+    `update_cache`, constructeurs statiques) gardent signature et comportement.
+  Contexte à instance : n'utiliser QUE le @kube::Client fourni, pour toutes les requêtes, discovery comprise, et
+    pour le `K8sRaw` de cette instance. AUCUN repli sur les statiques ou providers globaux, ni à la
+    construction ni ensuite : deux contextes d'un même processus sont indépendants.
+  Cache de discovery d'une instance : le sien, partagé par ses clones, peuplé au premier besoin (mêmes
+    exclusions d'APIServices agrégés), rafraîchi par `update_crd_cache` de son module. Un échec de découverte
+    est rendu en ERREUR au script, jamais une panique, et rien n'est mis en cache : l'appel suivant réessaie.
+  Labels et `ownerReference` d'une instance : AUCUN par défaut ; seuls ceux posés par `with_labels` et
+    `with_owner(owner, namespace)` sont injectés, sous les mêmes règles que ceux des providers. Un owner global
+    n'est jamais hérité : sur un autre cluster il désignerait un objet absent, et le ramasse-miettes
+    supprimerait la ressource créée.
+  Le `fieldManager` du Server-Side Apply reste @crate::get_client_name dans les deux contextes : il désigne le
+    programme, pas l'identité.
+  Les objets rendus par un contexte (handles, objets, workloads, raw) restent liés à lui : aucune opération
+    dérivée ne change de client.
 
 Must not:
   Auto-wire quoi que ce soit dans @crate::engine::Script::new_bare (les trois enregistreurs
@@ -334,6 +357,13 @@ Depends on:
   cosign/binary — RIEN : aucune dépendance externe ici (la signature est l'affaire de ./oci.rs).
 
 Exposes:
+  Sous `k8s` (issue #79) : @crate::k8s::K8sContext, `pub`, `Clone`, `Debug` écrit à la main (rien du client) —
+    `new(client: @kube::Client)`, `with_labels(serde_json::Value)`, `with_owner(owner: serde_json::Value,
+    namespace: impl Into<String>)`, `resource(name, ns: Option<String>) -> @crate::Result<K8sGeneric>`,
+    `raw() -> K8sRaw` ; et `pub fn k8s_module_with(context: K8sContext) -> @rhai::Module`, même liste de
+    fonctions, mêmes noms courts et mêmes sémantiques que @crate::k8s::k8s_module. `K8sGeneric`
+    porte son contexte dans un champ privé : il ne se construit plus par littéral hors de la crate. `K8sRaw`
+    garde son champ public `client`, qui suffit à le lier à son contexte.
   @crate::k8s::set_get_client/set_get_labels/set_get_owner/set_get_owner_ns, @crate::k8s::context_is_wired,
     @crate::k8s::update_cache (ré-export @crate::update_cache), @crate::k8s::k8s_rhai_register,
     @crate::k8s::k8s_module,
@@ -441,12 +471,16 @@ Raises:
     les deux `expect` posés par la migration sur le résolveur sont retirés, la panique n'y
     est plus contractuelle que pour l'initialisation de `CLIENT`/`CACHE`, où elle reste un
     `expect`).
+  Contexte à instance (issue #79) : un échec de discovery est rendu en @variant-Error::KubeError par
+    @crate::k8s::K8sContext::resource et en exception script par le `resource` de son module (jamais de
+    panique) ; sur `current_thread`, les deux rendent la même erreur du pont que le contexte global. La
+    panique de @crate::get_client_name non câblé sur patch/apply vaut aussi pour une instance.
 
 Handles:
   Providers « premier gagne » (@core::cell::OnceLock) jamais réécrasables — une réinitialisation
-    de contexte en process est IMPOSSIBLE par design, figé et documenté (un process = un
-    contexte).
-  @std::sync::LazyLock + @tokio::sync::RwLock : l'init discovery panique au premier touch ;
+    du contexte GLOBAL en process est IMPOSSIBLE par design, figé et documenté. Des contextes à instance
+    (issue #79) coexistent avec lui et entre eux.
+  @std::sync::LazyLock + @tokio::sync::RwLock (contexte global) : l'init discovery panique au premier touch ;
     @crate::k8s::update_cache est la SEULE voie douce de rattrapage (ancien cache gardé, le panic
     du premier touch EST définitif pour ce static — un hôte doit garantir que le premier appel
     réussit, sinon le pod redémarre : décision actée).
@@ -457,6 +491,14 @@ Handles:
     sont perdus silencieusement (workloads typés, borne documentée).
 
 Tasks:
+
+  [x] Verrouiller le Scenario « instance, raw, workloads et refresh restent sur son client » (validation de
+    #79 : router ces chemins vers le global laissait les tests verts). Test seul, plus la rustdoc de
+    `refresh_cache`, qui dit à tort que le cache d'instance n'y est jamais initialisé.
+  [x] Introduire le contexte interne (issue #79), refactor PUR : plus aucune lecture de statique hors du contexte
+    global, aucun changement de comportement, les tests existants passent SANS modification.
+  [x] Ajouter le contexte à instance, `K8sContext` et `k8s_module_with` (issue #79), selon les `Must` et les
+    Scenario « instance ». Jumelles : ../vyvil-core.sdd (CHANGELOG 0.11.0), ../docs.sdd.
   [x] Jumeau module du double (issue #47) : ajouter @crate::k8s_mock::k8s_mock_module dans ./k8s_mock.rs,
     qui partage la liste de registrations de @crate::k8s_mock::k8s_mock_rhai_register (une seule
     définition ; le double s'écrit aujourd'hui par macros `register_k8s_*!` sur l'engine : le motif
@@ -590,6 +632,8 @@ Tasks:
     Collision à traiter : `get`, `delete` et `patch` existent aussi dans `http` — vérifier par test
     qu'enregistrer `k8s` et `http` sur le même moteur garde le dispatch par type du premier argument.
     Jumelle de la tâche de ../vyvil-core.sdd, cochée dans le même commit.
+  [x] Remplacer le harnais local de capture `tracing` de ./k8s.rs par @crate::test_capture (issue #80) : mêmes
+    assertions, plus aucun appel direct à `with_default`. Voir ./test_capture.sdd.
 
 Scenario: k8s en feature off, tout s'éteint en bloc
   Given le crate compilé `--no-default-features` (k8s n'est PAS dans default, ./README l.34)
@@ -838,3 +882,34 @@ Scenario: fonctions documentées sous metadata (k8s)
     que rhai affiche seul. `gen_fn_signatures` rend par exemple `sha256(text: string) -> string` et jamais
     une signature sans retour
   And sans la feature, les mêmes tests de comportement passent sans différence
+
+Scenario: instance, deux clients ne se mélangent pas
+  Given deux faux apiservers aux discoveries différentes, un `K8sContext` sur chacun, sans AUCUN provider global
+  When chaque module résout une ressource, la crée et la lit
+  Then chaque requête, discovery comprise, part vers son seul serveur, et une CRD connue d'un seul n'est résolue
+    que par son contexte
+  And aucune panique « k8s context not initialized » ne survient
+
+Scenario: instance, ni labels ni owner hérités
+  Given des providers globaux qui rendent des labels et un owner, et un `K8sContext` nu
+  When son module crée un objet dans le namespace de cet owner
+  Then le corps envoyé ne porte ni ces labels ni `ownerReferences`
+  Given le même contexte avec `with_labels` et `with_owner`
+  Then le corps porte exactement ceux-là
+
+Scenario: instance, découverte en échec sans panique
+  Given un faux apiserver qui refuse la discovery puis l'accepte
+  When un script du module à instance appelle `resource` deux fois
+  Then le premier appel échoue en exception script et le second résout la ressource
+
+Scenario: instance, même surface que le module global
+  Given `k8s_module()` et `k8s_module_with(contexte)`
+  Then les deux ensembles de signatures de fonctions sont égaux
+
+Scenario: instance, raw, workloads et refresh restent sur son client
+  Given un faux apiserver d'instance et AUCUN provider global, dans un processus neuf
+  When son module appelle `new_raw().get_url`, les quatre constructeurs de workloads et `update_crd_cache`
+    après une première résolution
+  Then chacun envoie sa requête à ce serveur, aucune panique de câblage global ne survient, et le refresh
+    redemande la discovery à ce serveur
+
