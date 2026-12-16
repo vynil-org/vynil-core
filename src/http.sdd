@@ -584,6 +584,8 @@ Tasks:
     mêmes statut et corps que `http_get` sur un même faux serveur ; sous `#[tokio::test]`
     (`current_thread`), `http_get_async` répond alors que `http_get` rend l'erreur contractée.
     Reprendre `Exposes` et `Purpose` à la clôture.
+  [ ] Remplacer le harnais local de capture `tracing` de ./http.rs par @crate::test_capture (issue #80) : mêmes
+    assertions, plus aucun appel direct à `with_default`. Voir ./test_capture.sdd.
 
 Scenario: http par défaut mais jamais auto-wired
   Given la crate en default (`http` y est, ./Cargo.toml ligne 50) et un

@@ -401,6 +401,8 @@ Tasks:
     n'enregistre aucun helper hôte » restent verts, deux tests s'ajoutent (noms réseau, groupes
     retenus). Tâche jumelle de ./docs.sdd (page ../docs/handlebars_helpers.md) et du CHANGELOG,
     cochées dans le même commit.
+  [ ] Remplacer le harnais local de capture `tracing` de ./hbs.rs par @crate::test_capture (issue #80) : mêmes
+    assertions, plus aucun appel direct à `with_default`. Les DEUX harnais du fichier. Voir ./test_capture.sdd.
 
 Scenario: new compose les trois couches et les deux réglages hérités
   Given un @crate::hbs::HandleBars construit par @crate::hbs::HandleBars::new sous `hbs`

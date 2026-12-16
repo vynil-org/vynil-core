@@ -590,6 +590,8 @@ Tasks:
     Collision à traiter : `get`, `delete` et `patch` existent aussi dans `http` — vérifier par test
     qu'enregistrer `k8s` et `http` sur le même moteur garde le dispatch par type du premier argument.
     Jumelle de la tâche de ../vyvil-core.sdd, cochée dans le même commit.
+  [ ] Remplacer le harnais local de capture `tracing` de ./k8s.rs par @crate::test_capture (issue #80) : mêmes
+    assertions, plus aucun appel direct à `with_default`. Voir ./test_capture.sdd.
 
 Scenario: k8s en feature off, tout s'éteint en bloc
   Given le crate compilé `--no-default-features` (k8s n'est PAS dans default, ./README l.34)

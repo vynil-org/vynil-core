@@ -426,6 +426,8 @@ Tasks:
     table de doc des features de ./lib.rs et la rustdoc des deux modules disent que `diag` n'implique plus `rhai`
     (le noyau en est indépendant ; module d'hôte et double demandent `rhai` en plus) ; `Must` / `Exposes` /
     `References` à la clôture. Cochée dans le même commit que ./diag.sdd.
+  [ ] Déclarer `#[cfg(test)] mod test_capture;` dans ./lib.rs (issue #80). Jumelle de « Créer
+    ./test_capture.rs » de ./test_capture.sdd.
 
 Scenario: error_chain remonte la source de l'extérieur vers la racine
   Given une erreur à trois niveaux calquée sur un échec DNS reqwest

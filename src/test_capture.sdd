@@ -1,0 +1,56 @@
+Spec: test_capture
+
+Purpose:
+  Offrir aux tests de la crate l'UNIQUE façon de capturer les évènements `tracing`
+    (issue vynil-org/vynil-core#80). `tracing-core` calcule l'intérêt d'un callsite, tant qu'un seul
+    dispatcher est enregistré, auprès du seul défaut DU FIL QUI LE DÉCOUVRE : un test voisin sans
+    subscriber peut mettre un callsite en cache à « jamais » et laisser vide la capture d'un autre
+    (CI rouge de la PR #77). La protection est posée par le helper, donc impossible à oublier.
+
+Owns:
+  ./test_capture.rs
+
+References:
+  ./lib.rs — déclare `#[cfg(test)] mod test_capture;` (privé, sans gate de feature).
+  ./tooling.sdd (../tooling.sdd) — ../clippy.toml interdit la pose directe d'un subscriber hors d'ici.
+  ./engine.sdd, ./hbs.sdd, ./k8s.sdd, ./feeds.sdd, ./http.sdd, ./shell.sdd — les consommateurs.
+
+Must:
+  Exposer `capture_events(run)`, qui exécute la closure sous un subscriber de capture confiné au fil
+    courant et rend `(sortie de run, évènements)`, dans l'ordre d'émission.
+  Rendre un évènement capturé par CHAMP de chaque évènement : niveau (@tracing::Level), nom du champ,
+    valeur formatée par `Debug`. Aucun filtrage de niveau ni de champ : au consommateur de filtrer.
+  Exposer `messages(&[CapturedEvent])`, qui rend les seules valeurs du champ `message`, dans l'ordre.
+  Avant de poser le subscriber de capture, garantir que DEUX dispatchers inertes
+    (@tracing::subscriber::NoSubscriber) vivent aussi longtemps que le processus
+    (@std::sync::OnceLock), pour que `tracing-core` ne prenne jamais son raccourci à un dispatcher.
+  Porter la seule exemption `#[allow(clippy::disallowed_methods)]` de la crate, au plus près de
+    l'appel à @tracing::subscriber::with_default, avec sa justification.
+  Compiler sans warning dans toutes les portes de la batterie, y compris `--no-default-features`.
+
+Must not:
+  Installer un subscriber global (`set_global_default`).
+  Exister hors `cfg(test)` ni élargir la face publique de la crate.
+
+Depends on:
+  tracing (dépendance non optionnelle), tracing-subscriber (dev-dependency, `registry`).
+
+Exposes:
+  `pub(crate)` : `CapturedEvent { level, field, value }`, `capture_events`, `messages`.
+
+Tasks:
+  [ ] Créer ./test_capture.rs depuis les Scenario ci-dessous, tests d'abord. Jumelle de ./lib.sdd.
+
+Scenario: évènements et champs rendus dans l'ordre
+  Given une closure qui émet `warn!("un")`, puis `info!(err = "boum")`, et rend `42`
+  When elle passe par `capture_events`
+  Then la sortie est `42`, les évènements portent dans l'ordre (WARN, `message`, `un`) puis
+    (INFO, `err`, `"boum"` au format `Debug`), et `messages` rend `["un"]`
+
+Scenario: callsite découvert d'abord par un fil sans subscriber
+  Given un callsite propre à ce test, qu'aucun autre code n'atteint
+  When, dans `capture_events`, un fil fraîchement créé (sans subscriber) l'émet le premier, puis le
+    fil courant l'émet
+  Then l'évènement du fil courant est capturé
+  And celui de l'autre fil ne l'est pas
+  And sans les deux dispatchers inertes, ce test lancé SEUL échoue (preuve par mutation)

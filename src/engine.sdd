@@ -530,6 +530,8 @@ Tasks:
     `core`, `host`, `crypto`, `semver`, `password`, `oci` sous leurs features, dans cet ordre. Tests
     d'abord : une table écrite à la main (nom global → nom de module → méthode/libre) par module,
     comparée à l'introspection de l'engine et du module. Cocher dans le même commit que les jumelles.
+  [ ] Remplacer le harnais local de capture `tracing` de ./engine.rs par @crate::test_capture (issue #80) : mêmes
+    assertions, plus aucun appel direct à `with_default`. Voir ./test_capture.sdd.
 
 Scenario: sans rhai le module n'existe pas
   Given la crate compilée `--no-default-features` (sans `rhai`)

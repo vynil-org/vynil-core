@@ -9,11 +9,15 @@ Purpose:
 
 Owns:
   ./rustfmt.toml
+  ./clippy.toml
 
 Can modify:
   ./Cargo.toml
 
 Must:
+  Interdire par ./clippy.toml (`disallowed-methods`) la pose directe d'un subscriber `tracing`
+    (`with_default`, `set_default`, `set_global_default`, faces `subscriber` et `dispatcher`), tests
+    comme production : les captures de test passent par ./src/test_capture.sdd (issue #80).
   Contenir dans `[lints.clippy]` la famille stricte : `unwrap_used`, `expect_used`, `panic`,
     `unreachable`, `dbg_macro`, `todo`, `unimplemented`, `print_stdout`, `print_stderr`,
     `arithmetic_side_effects`, plus les groupes `pedantic` et `cargo`.
@@ -326,3 +330,6 @@ Done when:
   `cargo clippy --all-targets -- -D warnings` et `cargo clippy --all-features --all-targets
     -- -D warnings` trient sans warning, comme chaque entrée de la matrice de features, et
     `cargo +nightly fmt -- --check` passe.
+  [ ] Ajouter ./clippy.toml (issue #80) : `disallowed-methods` sur `with_default`, `set_default` et
+    `set_global_default` de `tracing::subscriber` et `tracing::dispatcher`, avec pour raison le renvoi à
+    @crate::test_capture. La seule exemption est dans ./src/test_capture.rs. Se coche après les migrations.

@@ -300,6 +300,8 @@ Tasks:
   [x] Rendre déterministe le test du Scenario « un filet de stderr sur sortie 0 » (CI rouge de #77) : un fil
     sans subscriber qui découvre le callsite `warn!(err)` le premier met son intérêt en cache à « jamais ».
     Correctif dans le seul harnais de test de ./shell.rs, sans `set_global_default`.
+  [ ] Remplacer le harnais local de capture `tracing` de ./shell.rs par @crate::test_capture (issue #80) : mêmes
+    assertions, plus aucun appel direct à `with_default`. `keep_callsite_interest_shared` disparaît. Voir ./test_capture.sdd.
 
 Scenario: la table des portes compile la face Rust sans rhai et le câblage sous rhai plus shell
   Given la crate compilée par `cargo check --no-default-features`
