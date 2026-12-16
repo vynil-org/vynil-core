@@ -69,16 +69,6 @@ pub fn context_is_wired() -> bool {
         && GET_OWNER_NS.get().is_some()
 }
 
-fn call_get_labels() -> Option<serde_json::Value> {
-    GET_LABELS.get().and_then(|f| f())
-}
-fn call_get_owner() -> Option<serde_json::Value> {
-    GET_OWNER.get().and_then(|f| f())
-}
-fn call_get_owner_ns() -> Option<String> {
-    GET_OWNER_NS.get().and_then(|f| f())
-}
-
 /// Builds the shared kube client from the injected [`GET_CLIENT`] factory.
 ///
 /// # Panics
@@ -88,6 +78,110 @@ fn call_get_owner_ns() -> Option<String> {
 fn build_client() -> Client {
     let f = GET_CLIENT.get().expect("k8s context not initialized");
     crate::rt::block_on(async move { f() }).expect("k8s client factory requires a multi-thread tokio runtime")
+}
+
+// ── Contexte interne (k8s.sdd issue #79, refactor PUR) ───────────────────────
+//
+// SEUL lecteur des statiques du module (`CLIENT`, `RAW_CLIENT`, `CACHE`) et des
+// providers (`GET_LABELS`, `GET_OWNER`, `GET_OWNER_NS`) : tout le code du module
+// passe par un contexte, plus aucun code de production ne lit lui-même ces
+// statiques. Une seule variante pour l'instant — `Global`, les statiques d'aujourd'hui,
+// résolues aussi tardivement qu'aujourd'hui (mêmes paniques, mêmes instants :
+// `CLIENT`/`RAW_CLIENT` par leur `LazyLock` respectif, `CACHE` au premier accès). Le
+// contexte À INSTANCE (`K8sContext`) voyage dans la tâche suivante ; `K8sGeneric` porte
+// déjà son contexte en champ privé, et les constructeurs de workloads et les résolveurs
+// passent par des fonctions internes prenant `&Context`.
+
+/// Le contexte d'exécution du module : seul lecteur de ses statiques et de ses
+/// providers (k8s.sdd issue #79).
+#[derive(Clone, Debug)]
+enum Context {
+    /// Le contexte global : les statiques et providers d'aujourd'hui.
+    Global,
+}
+
+impl Context {
+    /// Le client kube des opérations d'API (le statique [`CLIENT`] pour [`Context::Global`]).
+    fn client(&self) -> Client {
+        match self {
+            Context::Global => CLIENT.clone(),
+        }
+    }
+
+    /// Le client kube dédié aux appels bruts (le statique [`RAW_CLIENT`] pour
+    /// [`Context::Global`]) — un client DISTINCT de [`Self::client`] (k8s.sdd : deux
+    /// clients possibles, jamais mutualisés).
+    fn raw_client(&self) -> Client {
+        match self {
+            Context::Global => RAW_CLIENT.clone(),
+        }
+    }
+
+    /// Le cache de discovery (le statique [`CACHE`] pour [`Context::Global`]).
+    fn cache(&self) -> &RwLock<Discovery> {
+        match self {
+            Context::Global => &CACHE,
+        }
+    }
+
+    /// Les labels communs injectés à chaque écriture (provider `GET_LABELS` pour
+    /// [`Context::Global`]).
+    fn labels(&self) -> Option<serde_json::Value> {
+        match self {
+            Context::Global => GET_LABELS.get().and_then(|f| f()),
+        }
+    }
+
+    /// La owner-reference injectée à chaque écriture (provider `GET_OWNER` pour
+    /// [`Context::Global`]).
+    fn owner(&self) -> Option<serde_json::Value> {
+        match self {
+            Context::Global => GET_OWNER.get().and_then(|f| f()),
+        }
+    }
+
+    /// Le namespace du owner (provider `GET_OWNER_NS` pour [`Context::Global`]).
+    fn owner_ns(&self) -> Option<String> {
+        match self {
+            Context::Global => GET_OWNER_NS.get().and_then(|f| f()),
+        }
+    }
+
+    /// Rafraîchit le cache de discovery depuis le cluster, gardant le précédent en cas
+    /// de timeout ou d'échec (corps de [`update_cache`], routé par le contexte).
+    fn refresh_cache(&self) {
+        match self {
+            Context::Global => {
+                // La voie secours `rt::block_on` rend une erreur typée que `update_cache` n'a pas de
+                // canal pour rendre (rend unité, k8s.sdd) : l'échec du pont est tracé par un warn de la
+                // famille `E_DISCOVERY_WARN` nommant son exception, l'ancien cache est gardé (décision
+                // du développeur principal 2026-10-10 — le silence du `.ok()` ne contractait rien).
+                if let Err(e) = crate::rt::block_on(async move {
+                    match tokio::time::timeout(std::time::Duration::from_mins(1), async_populate_cache(self))
+                        .await
+                    {
+                        Ok(Ok(discovery)) => {
+                            *self.cache().write().await = discovery;
+                        }
+                        Ok(Err(e)) => {
+                            tracing::warn!(
+                                "E_DISCOVERY_WARN: update_k8s_crd_cache failed ({e}), keeping old cache"
+                            );
+                        }
+                        Err(_) => {
+                            tracing::warn!(
+                                "E_DISCOVERY_TIMEOUT: update_k8s_crd_cache exceeded 60s, keeping old cache"
+                            );
+                        }
+                    }
+                }) {
+                    tracing::warn!(
+                        "E_DISCOVERY_WARN: update_k8s_crd_cache bridge failed ({e}), keeping old cache"
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Wait timeout as a [`std::time::Duration`]; a negative timeout clamps to zero (immediate timeout).
@@ -266,7 +360,7 @@ fn aggregated_apiservice_group(spec: &serde_json::Value) -> Option<String> {
         .map(std::string::ToString::to_string)
 }
 
-async fn excluded_apiservice_groups() -> Vec<String> {
+async fn excluded_apiservice_groups(ctx: &Context) -> Vec<String> {
     let ar = ApiResource {
         group: "apiregistration.k8s.io".to_string(),
         version: "v1".to_string(),
@@ -274,7 +368,7 @@ async fn excluded_apiservice_groups() -> Vec<String> {
         kind: "APIService".to_string(),
         plural: "apiservices".to_string(),
     };
-    let api: Api<DynamicObject> = Api::all_with(CLIENT.clone(), &ar);
+    let api: Api<DynamicObject> = Api::all_with(ctx.client(), &ar);
     match api.list(&ListParams::default()).await {
         Ok(list) => list
             .items
@@ -288,10 +382,10 @@ async fn excluded_apiservice_groups() -> Vec<String> {
     }
 }
 
-async fn async_populate_cache() -> Result<Discovery> {
-    let excluded = excluded_apiservice_groups().await;
+async fn async_populate_cache(ctx: &Context) -> Result<Discovery> {
+    let excluded = excluded_apiservice_groups(ctx).await;
     let excluded_refs: Vec<&str> = excluded.iter().map(std::string::String::as_str).collect();
-    Discovery::new(CLIENT.clone())
+    Discovery::new(ctx.client())
         .exclude(&excluded_refs)
         .run()
         .await
@@ -299,8 +393,8 @@ async fn async_populate_cache() -> Result<Discovery> {
 }
 
 #[allow(clippy::expect_used)] // panic by design: no error channel in the CACHE static initializer (vyvil-core.sdd)
-fn populate_cache() -> Discovery {
-    crate::rt::block_on(async_populate_cache())
+fn populate_cache(ctx: &Context) -> Discovery {
+    crate::rt::block_on(async_populate_cache(ctx))
         .and_then(|r| r)
         .expect("create discovery (excluding api-services)")
 }
@@ -308,31 +402,14 @@ fn populate_cache() -> Discovery {
 /// Discovery cache, populated from the cluster on first access.
 ///
 /// Panics on first access if discovery fails; use [`update_cache`] for a graceful refresh.
-pub static CACHE: LazyLock<RwLock<Discovery>> = LazyLock::new(|| RwLock::new(populate_cache()));
+pub static CACHE: LazyLock<RwLock<Discovery>> =
+    LazyLock::new(|| RwLock::new(populate_cache(&Context::Global)));
 
 /// Refreshes the discovery cache from the cluster, keeping the previous one on timeout or failure.
 ///
 /// Exposed to Rhai as `update_k8s_crd_cache`.
 pub fn update_cache() {
-    // La voie secours `rt::block_on` rend une erreur typée que `update_cache` n'a pas de
-    // canal pour rendre (rend unité, k8s.sdd) : l'échec du pont est tracé par un warn de la
-    // famille `E_DISCOVERY_WARN` nommant son exception, l'ancien cache est gardé (décision
-    // du développeur principal 2026-10-10 — le silence du `.ok()` ne contractait rien).
-    if let Err(e) = crate::rt::block_on(async move {
-        match tokio::time::timeout(std::time::Duration::from_mins(1), async_populate_cache()).await {
-            Ok(Ok(discovery)) => {
-                *CACHE.write().await = discovery;
-            }
-            Ok(Err(e)) => {
-                tracing::warn!("E_DISCOVERY_WARN: update_k8s_crd_cache failed ({e}), keeping old cache");
-            }
-            Err(_) => {
-                tracing::warn!("E_DISCOVERY_TIMEOUT: update_k8s_crd_cache exceeded 60s, keeping old cache");
-            }
-        }
-    }) {
-        tracing::warn!("E_DISCOVERY_WARN: update_k8s_crd_cache bridge failed ({e}), keeping old cache");
-    }
+    Context::Global.refresh_cache();
 }
 
 /// A single live Kubernetes object: its API handle plus the metadata fetched at creation.
@@ -615,6 +692,125 @@ pub struct K8sGeneric {
     pub scope: Scope,
     /// Resolved kind (empty when unresolved).
     pub kind: String,
+    /// Execution context (k8s.sdd issue #79): the cache and client this handle was
+    /// resolved through, and the labels/owner providers its writes read. Private —
+    /// the handle is built by [`K8sGeneric::new`] and friends, not by literal.
+    ctx: Context,
+}
+
+/// Resolves a resource by kind or plural from the discovery cache — internal, takes the
+/// context to read from (k8s.sdd issue #79). Body of [`K8sGeneric::new`].
+fn resolve(ctx: &Context, name: &str, ns: Option<String>) -> Result<K8sGeneric> {
+    // Un ns vide est traité comme absent (k8s.sdd `Must`, décision actée) : pas d'URL
+    // invalide, repli all-namespaces ; le `ns` stocké sur le handle suit la même règle.
+    let ns = normalize_ns(ns);
+    crate::rt::block_on(async move {
+        if let Some((res, cap)) = ctx
+            .cache()
+            .read()
+            .await
+            .groups()
+            .flat_map(|group| {
+                group
+                    .resources_by_stability()
+                    .into_iter()
+                    .map(move |res: (ApiResource, ApiCapabilities)| (group, res))
+            })
+            .filter(|(_, (res, _))| {
+                name.eq_ignore_ascii_case(&res.kind) || name.eq_ignore_ascii_case(&res.plural)
+            })
+            .min_by_key(|(group, _res)| group.name())
+            .map(|(_, res)| res)
+        {
+            tracing::debug!("K8sGeneric::new Using {}/{}/{}", res.group, res.version, res.kind);
+            // Scope retenu (k8s.sdd `Must`) : Cluster OU ns absent OU ns vide →
+            // all_with ; sinon namespaced_with. `default_namespaced_with` était
+            // inatteignable (exigeait ns.is_none() faux et ns == None) — supprimé.
+            let api = match ns.as_ref().filter(|_| cap.scope != Scope::Cluster) {
+                Some(namespace) => Api::namespaced_with(ctx.client(), namespace, &res),
+                None => Api::all_with(ctx.client(), &res),
+            };
+            K8sGeneric {
+                api: Some(api),
+                ns,
+                scope: cap.scope,
+                kind: res.kind,
+                ctx: ctx.clone(),
+            }
+        } else {
+            K8sGeneric {
+                api: None,
+                ns: None,
+                scope: Scope::Cluster,
+                kind: String::new(),
+                ctx: ctx.clone(),
+            }
+        }
+    })
+}
+
+/// Resolves a resource by api group, version and kind/plural from the discovery cache —
+/// internal, takes the context to read from (k8s.sdd issue #79). Body of
+/// [`K8sGeneric::new_api_version`].
+fn resolve_api_version(
+    ctx: &Context,
+    api_group: &str,
+    version: &str,
+    name: &str,
+    ns: Option<String>,
+) -> Result<K8sGeneric> {
+    // Un ns vide est traité comme absent (k8s.sdd `Must`, décision actée), même règle que
+    // dans `resolve`.
+    let ns = normalize_ns(ns);
+    crate::rt::block_on(async move {
+        if let Some((res, cap)) = ctx
+            .cache()
+            .read()
+            .await
+            .groups()
+            .flat_map(|group| {
+                group
+                    .resources_by_stability()
+                    .into_iter()
+                    .map(move |res: (ApiResource, ApiCapabilities)| (group, res))
+            })
+            .filter(|(group, (res, _))| {
+                group.name() == api_group
+                    && res.version == version
+                    && (name.eq_ignore_ascii_case(&res.kind) || name.eq_ignore_ascii_case(&res.plural))
+            })
+            .min_by_key(|(group, _res)| group.name())
+            .map(|(_, res)| res)
+        {
+            tracing::debug!(
+                "K8sGeneric::new_api_version Using {}/{}/{}",
+                res.group,
+                res.version,
+                res.kind
+            );
+            // Même scope retenu que `resolve` (k8s.sdd `Must`) ; branche
+            // `default_namespaced_with` inatteignable supprimée.
+            let api = match ns.as_ref().filter(|_| cap.scope != Scope::Cluster) {
+                Some(namespace) => Api::namespaced_with(ctx.client(), namespace, &res),
+                None => Api::all_with(ctx.client(), &res),
+            };
+            K8sGeneric {
+                api: Some(api),
+                ns,
+                scope: cap.scope,
+                kind: res.kind,
+                ctx: ctx.clone(),
+            }
+        } else {
+            K8sGeneric {
+                api: None,
+                ns: None,
+                scope: Scope::Cluster,
+                kind: String::new(),
+                ctx: ctx.clone(),
+            }
+        }
+    })
 }
 
 impl K8sGeneric {
@@ -631,49 +827,7 @@ impl K8sGeneric {
     /// principal 2026-10-10). Returns [`Error::Stdio`] if the no-runtime fallback cannot
     /// build its temporary runtime.
     pub fn new(name: &str, ns: Option<String>) -> Result<Self> {
-        // Un ns vide est traité comme absent (k8s.sdd `Must`, décision actée) : pas d'URL
-        // invalide, repli all-namespaces ; le `ns` stocké sur le handle suit la même règle.
-        let ns = normalize_ns(ns);
-        crate::rt::block_on(async move {
-            if let Some((res, cap)) = CACHE
-                .read()
-                .await
-                .groups()
-                .flat_map(|group| {
-                    group
-                        .resources_by_stability()
-                        .into_iter()
-                        .map(move |res: (ApiResource, ApiCapabilities)| (group, res))
-                })
-                .filter(|(_, (res, _))| {
-                    name.eq_ignore_ascii_case(&res.kind) || name.eq_ignore_ascii_case(&res.plural)
-                })
-                .min_by_key(|(group, _res)| group.name())
-                .map(|(_, res)| res)
-            {
-                tracing::debug!("K8sGeneric::new Using {}/{}/{}", res.group, res.version, res.kind);
-                // Scope retenu (k8s.sdd `Must`) : Cluster OU ns absent OU ns vide →
-                // all_with ; sinon namespaced_with. `default_namespaced_with` était
-                // inatteignable (exigeait ns.is_none() faux et ns == None) — supprimé.
-                let api = match ns.as_ref().filter(|_| cap.scope != Scope::Cluster) {
-                    Some(namespace) => Api::namespaced_with(CLIENT.clone(), namespace, &res),
-                    None => Api::all_with(CLIENT.clone(), &res),
-                };
-                K8sGeneric {
-                    api: Some(api),
-                    ns,
-                    scope: cap.scope,
-                    kind: res.kind,
-                }
-            } else {
-                K8sGeneric {
-                    api: None,
-                    ns: None,
-                    scope: Scope::Cluster,
-                    kind: String::new(),
-                }
-            }
-        })
+        resolve(&Context::Global, name, ns)
     }
 
     /// Resolves a resource by api group, version and kind/plural from the discovery cache.
@@ -686,55 +840,7 @@ impl K8sGeneric {
     /// `current_thread` tokio runtime, [`Error::Stdio`] if the no-runtime fallback cannot
     /// build its temporary runtime (k8s.sdd `Raises`).
     pub fn new_api_version(api_group: &str, version: &str, name: &str, ns: Option<String>) -> Result<Self> {
-        // Un ns vide est traité comme absent (k8s.sdd `Must`, décision actée), même règle que
-        // dans `Self::new`.
-        let ns = normalize_ns(ns);
-        crate::rt::block_on(async move {
-            if let Some((res, cap)) = CACHE
-                .read()
-                .await
-                .groups()
-                .flat_map(|group| {
-                    group
-                        .resources_by_stability()
-                        .into_iter()
-                        .map(move |res: (ApiResource, ApiCapabilities)| (group, res))
-                })
-                .filter(|(group, (res, _))| {
-                    group.name() == api_group
-                        && res.version == version
-                        && (name.eq_ignore_ascii_case(&res.kind) || name.eq_ignore_ascii_case(&res.plural))
-                })
-                .min_by_key(|(group, _res)| group.name())
-                .map(|(_, res)| res)
-            {
-                tracing::debug!(
-                    "K8sGeneric::new_api_version Using {}/{}/{}",
-                    res.group,
-                    res.version,
-                    res.kind
-                );
-                // Même scope retenu que `Self::new` (k8s.sdd `Must`) ; branche
-                // `default_namespaced_with` inatteignable supprimée.
-                let api = match ns.as_ref().filter(|_| cap.scope != Scope::Cluster) {
-                    Some(namespace) => Api::namespaced_with(CLIENT.clone(), namespace, &res),
-                    None => Api::all_with(CLIENT.clone(), &res),
-                };
-                K8sGeneric {
-                    api: Some(api),
-                    ns,
-                    scope: cap.scope,
-                    kind: res.kind,
-                }
-            } else {
-                K8sGeneric {
-                    api: None,
-                    ns: None,
-                    scope: Scope::Cluster,
-                    kind: String::new(),
-                }
-            }
-        })
+        resolve_api_version(&Context::Global, api_group, version, name, ns)
     }
 
     /// Rhai constructor `k8s_resource(name, ns)`: namespaced [`Self::new`].
@@ -1002,9 +1108,9 @@ impl K8sGeneric {
     ) -> serde_json::Map<String, serde_json::Value> {
         prepare_handle(
             handle,
-            call_get_labels(),
-            call_get_owner(),
-            call_get_owner_ns(),
+            self.ctx.labels(),
+            self.ctx.owner(),
+            self.ctx.owner_ns(),
             self.ns.clone(),
             self.scope == Scope::Namespaced,
         )
@@ -1316,7 +1422,7 @@ impl K8sRaw {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            client: RAW_CLIENT.clone(),
+            client: Context::Global.raw_client(),
         }
     }
 
@@ -1429,6 +1535,25 @@ pub struct K8sDaemonSet {
     /// The `DaemonSet` as fetched.
     pub obj: DaemonSet,
 }
+
+/// Fetches a `DaemonSet` by namespace and name — internal, takes the context to read
+/// from (k8s.sdd issue #79). Body of [`K8sDaemonSet::get_deamonset`].
+fn fetch_daemonset(ctx: &Context, namespace: &str, name: &str) -> RhaiRes<K8sDaemonSet> {
+    // Un seul `Api` construit (k8s.sdd `Must`, nettoyage) : le handle porté réutilise
+    // l'`Api` de la lecture. Le `ns` vide est TRAITÉ COMME ABSENT (k8s.sdd Scenario
+    // « workloads — ns/name obligatoires », l. 674-677, rendu à la tâche de conversion
+    // où verrou @tower-test et implémentation voyagent ensemble, Tasks l. 446-451) :
+    // aucune URL `/namespaces//…`, repli toutes namespaces comme chez le resolveur.
+    let api: Api<DaemonSet> = match normalize_ns(Some(namespace.to_string())) {
+        Some(ns) => Api::namespaced(ctx.client(), &ns),
+        None => Api::all(ctx.client()),
+    };
+    let d = crate::rt::block_on(async { api.get(name).await.map_err(Error::KubeError) })
+        .and_then(|r| r)
+        .map_err(rhai_err)?;
+    Ok(K8sDaemonSet { api, obj: d })
+}
+
 impl K8sDaemonSet {
     /// Condition matching when `number_available` reached `desired_number_scheduled`.
     #[must_use]
@@ -1450,19 +1575,7 @@ impl K8sDaemonSet {
     /// Returns a Rhai error wrapping [`Error::KubeError`] if the API call fails.
     #[allow(clippy::needless_pass_by_value)] // signature imposée par l'API Rhai (vyvil-core.sdd)
     pub fn get_deamonset(namespace: String, name: String) -> RhaiRes<K8sDaemonSet> {
-        // Un seul `Api` construit (k8s.sdd `Must`, nettoyage) : le handle porté réutilise
-        // l'`Api` de la lecture. Le `ns` vide est TRAITÉ COMME ABSENT (k8s.sdd Scenario
-        // « workloads — ns/name obligatoires », l. 674-677, rendu à la tâche de conversion
-        // où verrou @tower-test et implémentation voyagent ensemble, Tasks l. 446-451) :
-        // aucune URL `/namespaces//…`, repli toutes namespaces comme chez le resolveur.
-        let api: Api<DaemonSet> = match normalize_ns(Some(namespace)) {
-            Some(ns) => Api::namespaced(CLIENT.clone(), &ns),
-            None => Api::all(CLIENT.clone()),
-        };
-        let d = crate::rt::block_on(async { api.get(&name).await.map_err(Error::KubeError) })
-            .and_then(|r| r)
-            .map_err(rhai_err)?;
-        Ok(K8sDaemonSet { api, obj: d })
+        fetch_daemonset(&Context::Global, &namespace, &name)
     }
 
     /// Metadata rendered as a Rhai value (JSON string round-trip).
@@ -1526,6 +1639,22 @@ pub struct K8sStatefulSet {
     /// The `StatefulSet` as fetched.
     pub obj: StatefulSet,
 }
+
+/// Fetches a `StatefulSet` by namespace and name — internal, takes the context to read
+/// from (k8s.sdd issue #79). Body of [`K8sStatefulSet::get_sts`].
+fn fetch_statefulset(ctx: &Context, namespace: &str, name: &str) -> RhaiRes<K8sStatefulSet> {
+    // Un seul `Api` construit (k8s.sdd `Must`, nettoyage) ; `ns` vide traité comme
+    // absent (Scenario « workloads », l. 674-677 — voir `fetch_daemonset`).
+    let api: Api<StatefulSet> = match normalize_ns(Some(namespace.to_string())) {
+        Some(ns) => Api::namespaced(ctx.client(), &ns),
+        None => Api::all(ctx.client()),
+    };
+    let d = crate::rt::block_on(async { api.get(name).await.map_err(Error::KubeError) })
+        .and_then(|r| r)
+        .map_err(rhai_err)?;
+    Ok(K8sStatefulSet { api, obj: d })
+}
+
 impl K8sStatefulSet {
     /// Condition matching when `available_replicas` reached `spec.replicas` (defaults 1/0).
     #[must_use]
@@ -1548,16 +1677,7 @@ impl K8sStatefulSet {
     /// Returns a Rhai error wrapping [`Error::KubeError`] if the API call fails.
     #[allow(clippy::needless_pass_by_value)] // signature imposée par l'API Rhai (vyvil-core.sdd)
     pub fn get_sts(namespace: String, name: String) -> RhaiRes<K8sStatefulSet> {
-        // Un seul `Api` construit (k8s.sdd `Must`, nettoyage) ; `ns` vide traité comme
-        // absent (Scenario « workloads », l. 674-677 — voir `get_deamonset`).
-        let api: Api<StatefulSet> = match normalize_ns(Some(namespace)) {
-            Some(ns) => Api::namespaced(CLIENT.clone(), &ns),
-            None => Api::all(CLIENT.clone()),
-        };
-        let d = crate::rt::block_on(async { api.get(&name).await.map_err(Error::KubeError) })
-            .and_then(|r| r)
-            .map_err(rhai_err)?;
-        Ok(K8sStatefulSet { api, obj: d })
+        fetch_statefulset(&Context::Global, &namespace, &name)
     }
 
     /// Metadata rendered as a Rhai value (JSON string round-trip).
@@ -1621,6 +1741,22 @@ pub struct K8sDeploy {
     /// The Deployment as fetched.
     pub obj: Deployment,
 }
+
+/// Fetches a `Deployment` by namespace and name — internal, takes the context to read
+/// from (k8s.sdd issue #79). Body of [`K8sDeploy::get_deployment`].
+fn fetch_deployment(ctx: &Context, namespace: &str, name: &str) -> RhaiRes<K8sDeploy> {
+    // Un seul `Api` construit (k8s.sdd `Must`, nettoyage) ; `ns` vide traité comme
+    // absent (Scenario « workloads », l. 674-677 — voir `fetch_daemonset`).
+    let api: Api<Deployment> = match normalize_ns(Some(namespace.to_string())) {
+        Some(ns) => Api::namespaced(ctx.client(), &ns),
+        None => Api::all(ctx.client()),
+    };
+    let d = crate::rt::block_on(async { api.get(name).await.map_err(Error::KubeError) })
+        .and_then(|r| r)
+        .map_err(rhai_err)?;
+    Ok(K8sDeploy { api, obj: d })
+}
+
 impl K8sDeploy {
     /// Condition matching when the `Available` status condition is `"True"`.
     #[must_use]
@@ -1644,16 +1780,7 @@ impl K8sDeploy {
     /// Returns a Rhai error wrapping [`Error::KubeError`] if the API call fails.
     #[allow(clippy::needless_pass_by_value)] // signature imposée par l'API Rhai (vyvil-core.sdd)
     pub fn get_deployment(namespace: String, name: String) -> RhaiRes<K8sDeploy> {
-        // Un seul `Api` construit (k8s.sdd `Must`, nettoyage) ; `ns` vide traité comme
-        // absent (Scenario « workloads », l. 674-677 — voir `get_deamonset`).
-        let api: Api<Deployment> = match normalize_ns(Some(namespace)) {
-            Some(ns) => Api::namespaced(CLIENT.clone(), &ns),
-            None => Api::all(CLIENT.clone()),
-        };
-        let d = crate::rt::block_on(async { api.get(&name).await.map_err(Error::KubeError) })
-            .and_then(|r| r)
-            .map_err(rhai_err)?;
-        Ok(K8sDeploy { api, obj: d })
+        fetch_deployment(&Context::Global, &namespace, &name)
     }
 
     /// Metadata rendered as a Rhai value (JSON string round-trip).
@@ -1717,6 +1844,22 @@ pub struct K8sJob {
     /// The Job as fetched.
     pub obj: Job,
 }
+
+/// Fetches a `Job` by namespace and name — internal, takes the context to read from
+/// (k8s.sdd issue #79). Body of [`K8sJob::get_job`].
+fn fetch_job(ctx: &Context, namespace: &str, name: &str) -> RhaiRes<K8sJob> {
+    // Un seul `Api` construit (k8s.sdd `Must`, nettoyage) ; `ns` vide traité comme
+    // absent (Scenario « workloads », l. 674-677 — voir `fetch_daemonset`).
+    let api: Api<Job> = match normalize_ns(Some(namespace.to_string())) {
+        Some(ns) => Api::namespaced(ctx.client(), &ns),
+        None => Api::all(ctx.client()),
+    };
+    let j = crate::rt::block_on(async { api.get(name).await.map_err(Error::KubeError) })
+        .and_then(|r| r)
+        .map_err(rhai_err)?;
+    Ok(K8sJob { api, obj: j })
+}
+
 impl K8sJob {
     /// Fetches a `Job` by namespace and name (Rhai `get_job` entry point).
     ///
@@ -1725,16 +1868,7 @@ impl K8sJob {
     /// Returns a Rhai error wrapping [`Error::KubeError`] if the API call fails.
     #[allow(clippy::needless_pass_by_value)] // signature imposée par l'API Rhai (vyvil-core.sdd)
     pub fn get_job(namespace: String, name: String) -> RhaiRes<K8sJob> {
-        // Un seul `Api` construit (k8s.sdd `Must`, nettoyage) ; `ns` vide traité comme
-        // absent (Scenario « workloads », l. 674-677 — voir `get_deamonset`).
-        let api: Api<Job> = match normalize_ns(Some(namespace)) {
-            Some(ns) => Api::namespaced(CLIENT.clone(), &ns),
-            None => Api::all(CLIENT.clone()),
-        };
-        let j = crate::rt::block_on(async { api.get(&name).await.map_err(Error::KubeError) })
-            .and_then(|r| r)
-            .map_err(rhai_err)?;
-        Ok(K8sJob { api, obj: j })
+        fetch_job(&Context::Global, &namespace, &name)
     }
 
     /// Metadata rendered as a Rhai value (JSON string round-trip).
@@ -2863,6 +2997,7 @@ mod tests {
                 ns: Some("ns".to_string()),
                 scope: Scope::Namespaced,
                 kind: "ConfigMap".to_string(),
+                ctx: Context::Global,
             },
             handle,
         )
@@ -3595,6 +3730,7 @@ mod tests {
                 Scope::Namespaced
             },
             kind: "Pod".to_string(),
+            ctx: Context::Global,
         };
         let seen2 = Arc::clone(&seen);
         let responder = rt.spawn(async move {
@@ -3709,6 +3845,7 @@ mod tests {
             ns: None,
             scope: Scope::Cluster,
             kind: String::new(),
+            ctx: Context::Global,
         };
         assert!(!unresolved.exist());
         let mut g = unresolved;
@@ -4010,6 +4147,7 @@ mod tests {
             ns: Some("app".to_string()),
             scope: Scope::Namespaced,
             kind: "Job".to_string(),
+            ctx: Context::Global,
         };
         let seen2 = Arc::clone(&seen);
         let responder = rt.spawn(async move {
@@ -4421,7 +4559,7 @@ mod tests {
             let (disco, events) = rt
                 .block_on(rt.spawn(async move {
                     crate::test_capture::capture_events(|| {
-                        crate::rt::block_on(async_populate_cache())
+                        crate::rt::block_on(async_populate_cache(&Context::Global))
                             .expect("le pont sert sur le worker")
                             .expect("la discovery réussit SANS exclusions malgré le listage raté")
                     })
@@ -5036,6 +5174,7 @@ mod tests {
             ns: None,
             scope: Scope::Cluster,
             kind: String::new(),
+            ctx: Context::Global,
         };
         let mut engine = Engine::new();
         k8s_rhai_register(&mut engine);
@@ -5323,6 +5462,7 @@ mod tests {
             ns: None,
             scope: Scope::Cluster,
             kind: "ghost".to_string(),
+            ctx: Context::Global,
         }
     }
 
