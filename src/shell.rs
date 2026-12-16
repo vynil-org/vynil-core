@@ -319,6 +319,7 @@ mod tests {
     /// `set_global_default`).
     #[test]
     fn stderr_on_zero_exit_is_a_warned_error_without_stdout() {
+        keep_callsite_interest_shared();
         let capture = WarnCapture::default();
         let subscriber = tracing_subscriber::registry::Registry::default().with(capture.clone());
         let text = tracing::subscriber::with_default(subscriber, || {
@@ -468,6 +469,18 @@ mod tests {
     // ── Harnais de capture `tracing::warn` (patron de ./engine.rs, élargi aux noms de
     // champs : le contrat de ./shell.sdd nomme le champ `err`, pas `message`). Retient
     // (niveau, champ, valeur formatée) de chaque évènement, confiné au fil courant. ──
+    /// Tant qu'un seul dispatcher est enregistré, `tracing-core` calcule l'intérêt d'un callsite
+    /// auprès du seul défaut du fil qui le découvre : un test voisin sans subscriber peut alors
+    /// mettre `warn!(err)` en cache à « jamais » et vider la capture. Deux dispatchers inertes
+    /// vivant aussi longtemps que le processus interdisent ce raccourci, sans rien installer en
+    /// global.
+    fn keep_callsite_interest_shared() {
+        static INERT: std::sync::OnceLock<[tracing::Dispatch; 2]> = std::sync::OnceLock::new();
+        INERT.get_or_init(|| {
+            std::array::from_fn(|_| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()))
+        });
+    }
+
     #[derive(Clone, Default)]
     struct WarnCapture(std::sync::Arc<std::sync::Mutex<Vec<(tracing::Level, String, String)>>>);
 
