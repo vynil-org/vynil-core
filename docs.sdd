@@ -262,6 +262,21 @@ Tasks:
     ./README.md ajoute une courte section « Rust API (async-first) » qui liste les cinq clients et la
     ré-exportation de `object_store` (`vynil_core::s3::object_store`) ; la page ne contracte rien, en
     cas d'écart la spec du module fait foi (règle de cette spec).
+  [x] ./docs/rhai_helpers.md, ./docs/mocking.md et ./README.md : documenter la feature `diag` (issue #70) —
+    une section numérotée dans la page des helpers (module d'hôte `diag_module`, `get_item`, forme de la
+    map `{ body, content_type, redactions, truncated, data }`, deux familles de codes `DIAG-00x` du serveur
+    et `DIAGC-00x` du client), la phrase de principe « l'hôte fournit l'identité, le script interroge »,
+    `bearer_client` et son interdiction de l'en-tête par requête (raison : la couche d'auth de kube
+    l'écrase), la lecture bornée et `truncated` (fin gardée pour les logs) ; une section pour
+    `diag_mock_module` dans la page du mock ; la ligne de la feature dans la table du README. Reprendre
+    au mot près les bornes de ./src/diag.sdd. Documenter aussi les deux contraintes de l'hôte du noyau : le
+    retry de kube (`default_retry = false` pour distinguer `Unavailable`, sinon `Timeout`) et le provider
+    rustls de processus à installer quand plusieurs sont compilés. Jumelle de ./src/diag.sdd, cochée dans le
+    même commit.
+  [x] ./docs/rhai_helpers.md, ./docs/mocking.md et ./README.md : reprendre la feature `diag` (tâche « Découpler `diag`
+    de `rhai` » de ./src/diag.sdd) — `diag` n'implique plus `rhai` (table des features, entête de la section 19 et
+    de la section 7 du mock, ligne du README), le noyau Rust est utilisable sans moteur de script, le module d'hôte
+    et le double demandent `rhai` en plus. Jumelle de ./src/diag.sdd, cochée dans le même commit.
 
 Done when:
   Les trois pages et ./README.md ne contiennent plus une phrase contredisant la spec d'un module,

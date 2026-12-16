@@ -30,6 +30,7 @@
 //! | `query_client` | ❌ | Shared read kernel of the protocol clients (`query_client::QueryClient`, `QueryClientConfig`, `QueryError`, public types): host-configured client, bounded streaming reads, auto step, typed errors. Enabled by `prometheus` or `loki`, which imply it. Implies `http`, `rt` and `rhai` |
 //! | `prometheus` | ❌ | Read connector for Prometheus-compatible APIs (`prometheus::prometheus_module` + `prometheus_mock::prometheus_mock_module`, async Rust client `prometheus::PrometheusClient`): a host module over the `query_client` kernel — the host configures the client, scripts only query. Implies `query_client` |
 //! | `loki` | ❌ | Read connector for Loki (`loki::loki_module` + `loki_mock::loki_mock_module`, async Rust client `loki::LokiClient`): a host module over the `query_client` kernel, same principle as `prometheus`, no shared code with it. Implies `query_client` |
+//! | `diag` | ❌ | Read client of the vynil instances diagnostic API (`diag::DiagClient`, `diag::bearer_client`, host module `diag::diag_module` + `diag_mock`): the host provides the identity (the `kube::Client`), the script only queries; GET-only, bounded streaming reads, typed errors with stable codes. Implies `rt`; the host module `diag::diag_module` and the double `diag_mock` need `rhai` too — the Rust core (`diag::DiagClient`, `diag::bearer_client`) does not |
 //! | `feeds` | ❌ | RSS/Atom feed reading (`feeds::feed_read` / `feeds::feed_poll` + `feeds_mock`, feed-rs based; async Rust client `feeds::FeedClient`). Implies `http`, `rt` and `rhai` |
 //!
 //! ```toml
@@ -143,8 +144,11 @@ use thiserror::Error;
 /// ungated), `KEY-OPENSSL-001` (`Error::OpenSSL`, feature `crypto`), `CANCEL-001`
 /// ([`Error::Cancelled`], ungated), `QUERY-001` to `QUERY-009` (`Error::Query`, feature
 /// `query_client`, carried by `QueryError`'s own Display), `FEED-001` (`Error::FeedInvalid`,
-/// feature `feeds`), `FEED-002` (`Error::FeedCursor`, feature `feeds`) and `S3-001` to `S3-004`
-/// (`Error::S3`, feature `s3`, carried by `S3Error`'s own Display). They are stable
+/// feature `feeds`), `FEED-002` (`Error::FeedCursor`, feature `feeds`), `S3-001` to `S3-004`
+/// (`Error::S3`, feature `s3`, carried by `S3Error`'s own Display), `DIAG-001` to `DIAG-007`
+/// and `DIAG-500` (`Error::Diag`, feature `diag`, errors of the diagnostic server) and
+/// `DIAGC-001` to `DIAGC-006` (client errors, raised before the server) — the two `diag`
+/// families carried by `DiagError`'s own Display. They are stable
 /// identifiers meant to be searched for by consumers — part of the API contract.
 #[derive(Error, Debug)]
 pub enum Error {
@@ -188,6 +192,15 @@ pub enum Error {
     #[cfg_attr(docsrs, doc(cfg(feature = "query_client")))]
     #[error("{0}")]
     Query(#[from] crate::query_client::QueryError),
+
+    /// Failure of the diagnostic API client (feature `diag`, see [`diag::DiagError`] and
+    /// `diag.sdd`). Its Display carries a stable code of its own — `DIAG-001` to `DIAG-007`
+    /// and `DIAG-500` for the diagnostic server, `DIAGC-001` to `DIAGC-006` for the client —
+    /// and never embeds a token or a credential-bearing URL.
+    #[cfg(feature = "diag")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "diag")))]
+    #[error("{0}")]
+    Diag(#[from] crate::diag::DiagError),
 
     /// Failure of the S3 client of the `s3` module (feature `s3`, see [`s3::S3Error`] and
     /// `s3.sdd`). Its Display carries a stable code of its own, `S3-001` to `S3-004`, and never
@@ -499,6 +512,21 @@ pub mod loki;
 /// function name and same output shape, no network.
 pub mod loki_mock;
 
+#[cfg(feature = "diag")]
+#[cfg_attr(docsrs, doc(cfg(feature = "diag")))]
+/// Read client of the vynil instances diagnostic API ([`diag::DiagClient`], [`diag::bearer_client`]):
+/// GET-only over the aggregated API, over a [`kube::Client`] the HOST provides — the host supplies
+/// the identity, the script only queries, through the host module `diag::diag_module` (compiled
+/// under `diag` AND `rhai` only). Bounded streaming reads and typed errors; no Rhai type in the
+/// kernel: a consumer without a scripting engine uses the Rust core alone.
+pub mod diag;
+#[cfg(all(feature = "diag", feature = "rhai"))]
+#[cfg_attr(docsrs, doc(cfg(all(feature = "diag", feature = "rhai"))))]
+/// Fixture-driven double of the `diag` host module ([`diag_mock::diag_mock_module`]): same
+/// function name and same output shape, no network. Needs `diag` AND `rhai` — like the host
+/// module it doubles; the Rust kernel of `diag` stands alone under `diag` only.
+pub mod diag_mock;
+
 #[cfg(feature = "feeds")]
 #[cfg_attr(docsrs, doc(cfg(feature = "feeds")))]
 /// RSS/Atom feed reader ([`feeds::feed_read`] stateless, [`feeds::feed_poll`] with an opaque
@@ -788,7 +816,7 @@ mod tests {
         use base64::Engine as _;
         let e = Error::MethodFailed("GET".to_string(), 503, "body".to_string());
         assert_eq!(e.http_body(), Some("body"));
-        // Les 15 autres variantes non gated (les 13 gated sont couvertes dans leurs modules
+        // Les 15 autres variantes non gated (les 18 gated sont couvertes dans leurs modules
         // `#[cfg(feature = ...)]`).
         let cases: Vec<Error> = vec![
             Error::SerializationError(serde_err()),
@@ -952,7 +980,7 @@ mod tests {
         );
     }
 
-    // ── Display exacts des 13 variantes gated, groupe par feature ──
+    // ── Display exacts des 18 variantes gated, groupe par feature ──
     #[cfg(feature = "hbs")]
     mod display_hbs {
         use super::Error;
@@ -1120,6 +1148,76 @@ mod tests {
         #[test]
         fn http_body_is_none_for_query_error() {
             assert_eq!(Error::Query(QueryError::Unauthorized).http_body(), None);
+        }
+    }
+
+    // ── Display de la variante gated `diag` (côté racine : Error::Diag porte le Display de
+    // DiagError, codes stables DIAG-001..007 + DIAG-500 serveur et DIAGC-001..006 client, avant
+    // le serveur ; http_body = None) ──
+    #[cfg(feature = "diag")]
+    mod display_diag {
+        use super::Error;
+        use crate::diag::{DiagError, ServerCode};
+        use std::error::Error as _;
+
+        #[test]
+        fn display_diag_server_error_carries_its_stable_code() {
+            let inner = DiagError::Server {
+                code: ServerCode::InstanceNotFound,
+                status: 404,
+                message: "Instance not found".to_string(),
+            };
+            let msg = inner.to_string();
+            assert!(
+                msg.contains("DIAG-002"),
+                "le Display de DiagError::Server porte son code stable : {msg}"
+            );
+            let err = Error::Diag(inner);
+            assert_eq!(
+                err.to_string(),
+                msg,
+                "Error::Diag affiche le Display du DiagError brut"
+            );
+            assert_eq!(
+                err.source().map(ToString::to_string),
+                Some(msg),
+                "From alimente source()"
+            );
+        }
+
+        #[test]
+        fn display_diag_client_errors_carry_their_stable_codes() {
+            // Les erreurs du client (avant le serveur) portent leur propre famille DIAGC-00x,
+            // distincte par construction des codes serveur DIAG-00x.
+            let invalid = Error::Diag(DiagError::InvalidInput("namespace « Bad_NS » refusé".to_string()));
+            assert!(
+                invalid.to_string().contains("DIAGC-001"),
+                "InvalidInput porte DIAGC-001 : {invalid}"
+            );
+            let timeout_inner = DiagError::Timeout;
+            let msg = timeout_inner.to_string();
+            let timeout = Error::Diag(timeout_inner);
+            assert!(
+                timeout.to_string().contains("DIAGC-005"),
+                "Timeout porte DIAGC-005 : {timeout}"
+            );
+            assert_eq!(
+                timeout.source().map(ToString::to_string),
+                Some(msg),
+                "From alimente source()"
+            );
+        }
+
+        #[test]
+        fn from_diag_error_converts_into_error_diag() {
+            let err: Error = DiagError::Timeout.into();
+            assert!(matches!(err, Error::Diag(DiagError::Timeout)));
+        }
+
+        // http_body = None sur la variante gated `diag`.
+        #[test]
+        fn http_body_is_none_for_diag_variant() {
+            assert_eq!(Error::Diag(DiagError::Timeout).http_body(), None);
         }
     }
 

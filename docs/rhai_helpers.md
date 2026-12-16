@@ -23,7 +23,7 @@ registrars, then `add_common`. Not everything is wired in automatically — four
 | Always (given `rhai`) | `core` (no host authority), `host` (environment and logs), `crypto` (`sha256`, `crc32_hash`), `semver` | Yes, unconditionally |
 | Cargo-feature-gated, auto-wired | `host` with `fs` / `shell`, `crypto` with `crypto`, `password`, `oci` | Yes, when the matching Cargo feature is enabled |
 | Never auto-wired | `http`, `k8s`, `s3`, `feeds` | **No** — call the `*_rhai_register` function yourself on `script.engine` |
-| Host modules — no registrar at all | `prometheus`, `loki` | **No** — the host builds the module from a configured `QueryClient` and registers it under a name of its own |
+| Host modules — no registrar at all | `prometheus`, `loki`, `diag` | **No** — the host builds the module from a configured client (`QueryClient` for `prometheus`/`loki`, a `DiagClient` for `diag`) and registers it under a name of its own |
 
 The third tier is opt-in regardless of Cargo features — `http`/`k8s`/`s3`/`feeds` each pull in
 `rhai` themselves (their core types are built as Rhai-facing APIs, not a plain-Rust API with a
@@ -50,8 +50,8 @@ subsection of section 13.
 
 Beyond just avoiding unwanted network/cluster access by default, leaving `http`/`k8s`/`s3`/`feeds`
 out of `new_bare` is what makes them mockable at the call site instead of at the crate level. Mock
-modules ship for `http`, `k8s`, `oci`, `feeds`, `prometheus` and `loki` (`http_mock`, `k8s_mock`,
-`oci_mock`, `feeds_mock`, `prometheus_mock`, `loki_mock` — see [mocking.md](mocking.md)); `s3` is
+modules ship for `http`, `k8s`, `oci`, `feeds`, `prometheus`, `loki` and `diag` (`http_mock`, `k8s_mock`,
+`oci_mock`, `feeds_mock`, `prometheus_mock`, `loki_mock`, `diag_mock` — see [mocking.md](mocking.md)); `s3` is
 deliberately the one network-facing module without a Rhai mock,
 tested through `object_store`'s in-memory store instead. Each mock registers (mostly) the same
 Rhai type and function names (`RestClient`, `K8sGeneric`, …) against fixture data or fixed canned
@@ -89,19 +89,22 @@ script.engine.register_static_module("core", vynil_core::engine::core_module());
 | `k8s` | `k8s::k8s_rhai_register` → `k8s::k8s_module` (`k8s`) | cluster | `K8sGeneric`, `K8sObject`, `DynamicObject`, `K8sRaw`, workload types |
 | `feeds` | `feeds::feeds_rhai_register` → `feeds::feeds_module` (`feeds`) | network | `feed_read`, `feed_poll` |
 
-`prometheus` and `loki` are deliberately outside this table: they are **host modules** — their
-twin takes a host-configured `vynil_core::query_client::QueryClient` and there is no registrar at
+`prometheus`, `loki` and `diag` are deliberately outside this table: they are **host modules** — their
+twin takes a host-configured client (`vynil_core::query_client::QueryClient` for `prometheus` and
+`loki`; a `vynil_core::diag::DiagClient` built on the host's own `kube::Client` for `diag`) and there
+is no registrar at
 all (a client is bound to one configured instance, with no handle type script-side; a motivated
 exception to the registrar-and-twin rule). The host registers the module through
-`Engine::register_static_module` under the name it chooses; the script passes only a query and a
-time range and never sees a URL, a tenant or a token — see sections 17 and 18.
+`Engine::register_static_module` under the name it chooses; the script passes only its query
+arguments and never sees a URL, a tenant or a token — see sections 17, 18 and 19.
 
 The test-double registrars (`httpmock_rhai_register`, `k8s_mock_rhai_register`,
 `oci_mock_rhai_register`, `feeds_mock_rhai_register`) are not part of the catalogue, by decision —
 they stay out of it as registrars. They do have module twins, though: `httpmock_module(mocks)`,
 `k8s_mock_module(mocks, created)`, `oci_mock_module()` and `feeds_mock_module(fixtures)`,
-registrable under the real module's name in place of its twin. The `prometheus` and `loki`
-doubles (`prometheus_mock_module(fixtures)`, `loki_mock_module(fixtures)`) mirror the host-module
+registrable under the real module's name in place of its twin. The `prometheus`, `loki`
+and `diag` doubles (`prometheus_mock_module(fixtures)`, `loki_mock_module(fixtures)`,
+`diag_mock_module(fixtures)`) mirror the host-module
 shape: modules only, no registrar — see [mocking.md](mocking.md).
 
 #### Naming rule
@@ -175,6 +178,7 @@ identical: the documentation is pure metadata, with no second copy of the regist
 | `query_client` *(internal; implies `http`, `rt`, `rhai`)* | the shared read kernel the `prometheus` and `loki` connectors are built on (sections 17, 18) — a consumer activates one of those, never this one alone | n/a — Rust API only, registers nothing of its own |
 | `prometheus` *(implies `query_client` → `http`, `rt`, `rhai`)* | the `prometheus` host module — `query`, `query_range` (see section 17) | **no** — the host registers the configured module under its own name |
 | `loki` *(implies `query_client` → `http`, `rt`, `rhai`)* | the `loki` host module — `query_range` (see section 18) | **no** — the host registers the configured module under its own name |
+| `diag` *(implies `rt`; needs `rhai` too for the module)* | the `diag` host module — the read client of the vynil instances diagnostic API, `get_item` (see section 19) | **no** — the host registers the configured module under its own name |
 
 ---
 
@@ -947,3 +951,137 @@ let logs = client
 
 The Rhai face is a synchronous projection of this client: `<host>::query_range` calls the same
 kernel function.
+
+---
+
+## 19. Feature `diag` — host module (the host registers it)
+
+Read client of the vynil instances diagnostic API — an aggregated API server
+(`admin.vynil.solidite.fr/v1`, `GET` only) — feature `diag` (off by default; `diag = ["dep:kube", "dep:k8s-openapi", "rt"]`, plus the `http-body-util` and `secrecy` dependencies; it does **not** imply `rhai`: the Rust core — `DiagClient`, `bearer_client` — compiles without it, and `diag_module` / `diag_mock` appear when `rhai` is enabled too). The principle behind it: **the host
+provides the identity, the script queries.** The identity is what varies here — a service account
+for an autonomous job, a user token for an interactive query — not just the URL. The host builds a
+`vynil_core::diag::DiagClient` on its own `kube::Client` and a `DiagConfig`, derives a Rhai `Module`
+from it, and registers that module under the name it chooses. The script passes only `kind`,
+`namespace`, `name` and `item` — it never sees, and cannot reach, the client, its configuration, a
+token or a URL. The core never touches authentication: the host keeps all of kube's native
+management (`token_file` rotation, `exec`, OIDC with refresh). There is no fallback — without an
+explicit client the module does not get built.
+
+```rust
+let client = DiagClient::new(kube_client, DiagConfig::default());    // host-side, once
+script.engine.register_static_module("diag", vynil_core::diag::diag_module(client));
+// script: let r = diag::get_item("tenant", "ns1", "inst", "state"); r.data.phase
+```
+
+There is deliberately **no** `diag_rhai_register` global registrar (same pattern as `prometheus` and
+`loki`), so the single function exists only qualified under the chosen name.
+
+| Signature | Returns | Notes |
+|---|---|---|
+| `<host>::get_item(kind, namespace, name, item)` | `map` `{body, content_type, redactions, truncated, data}` | A `GET` — no body, no query parameter — on `/apis/admin.vynil.solidite.fr/v1/namespaces/{namespace}/{kind}/{name}/{item}`. Validation is local and runs **before** any request (see below); any refusal is a script failure carrying `DIAGC-001`, with no request sent |
+
+Local validation, before any network request:
+
+- `kind` is one of {`tenantinstances`, `serviceinstances`, `systeminstances`} — the short forms `tenant` /
+  `service` / `system` are accepted and brought to the plural form;
+- `item` is one of the closed list of nine items: `clusterinfo`, `vynilconfig`, `packages`,
+  `popularitycontest`, `state`, `children`, `agentlog`, `childlogs`, `operatorlog`;
+- `namespace` and `name` match the server's DNS-1123 regex `^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$`
+  (fully anchored match — the embedded-dot series `a..b` passes as it does at the server; a bare
+  `..`, a leading or trailing dot are refused);
+- the comparison is exact, case-sensitive, with no trimming and no normalization.
+
+Output is the map `{ body, content_type, redactions, truncated, data }`:
+
+- `body` — the body read as UTF-8 with replacement (`from_utf8_lossy`);
+- `content_type` — `"application/json"`, `"application/yaml"` or `"text/plain"` (a `charset`
+  parameter is tolerated and ignored; any other type is a `DIAGC-006` failure). The server serves
+  `application/json` for `clusterinfo`, `packages`, `popularitycontest` and `children`,
+  `application/yaml` for `vynilconfig` and `state`, `text/plain` for `agentlog`, `childlogs` and
+  `operatorlog`;
+- `redactions` — `#{ distinct, occurrences }` or `()`: read from the `X-Diag-Redactions` header
+  (`distinct=N;occurrences=M`), `Some` only when both keys are present and are decimal integers,
+  `()` otherwise (never an error, never a partial value); the three non-redacting items
+  (`clusterinfo`, `packages`, `popularitycontest`) have no such header and answer `()`;
+- `truncated` — `true` when the body went over the ceiling;
+- `data` — the structured view of the body: a map for `Json` **and** `Yaml` bodies (the YAML is
+  converted to JSON), `()` for `Text` bodies, and `()` whenever `truncated` is `true` (a cut
+  document is not a value).
+
+The volume is **bounded and visible**: `DiagConfig::max_bytes` is an always-active ceiling (a safe
+default value — 1 MiB — which the host raises or lowers, never an implicit "unlimited"; the
+`DiagConfig::timeout` default is 30 s), the response is
+read streamed in frames, never loaded whole before inspection, and `body` never exceeds
+`max_bytes`. A ceiling being hit renders `truncated: true` — never a silent truncation — and for
+`Text` bodies the cut falls on a UTF-8 character boundary. For `Text` bodies (the `agentlog`,
+`childlogs` and `operatorlog` items) the **end** of the stream is kept by default (the common case:
+the last lines of a log), or the **start** at the host's choice (`DiagConfig::keep`); for `Json`
+and `Yaml` the **start** is always kept, whatever `keep` is (the end of a structured document makes
+no sense). The ceiling says nothing to the server: it bounds what the client keeps and, for
+`keep = Start`, what it consumes.
+
+Errors are typed with stable codes, in two families — the diagnostic server's, and everything
+before the server:
+
+- **Server errors, code kept** — a non-2xx answer whose body is a JSON `{code, message}` with a code
+  of the list `DIAG-001` … `DIAG-007` and `DIAG-500` is an error of the server: its code, the
+  server's message and the HTTP status are kept, and the message starts with the literal code
+  (`DIAG-001: …`). `DIAG-001` denied (`Denied`), `DIAG-002` instance not found (`InstanceNotFound`),
+  `DIAG-003` invalid name (`InvalidName`), `DIAG-004` unknown kind (`UnknownKind`), `DIAG-005`
+  unknown item (`UnknownItem`), `DIAG-006` auth required (`AuthRequired`), `DIAG-007` packages
+  disabled (`PackagesDisabled`), `DIAG-500` internal (`Internal`). The server itself answers `401`
+  (`DIAG-006`) and `403` (`DIAG-001`): it is the **body**, never the status alone, that tells it
+  apart from a kube-apiserver refusal.
+- **Pre-server errors, client codes** — `DIAGC-001` … `DIAGC-006`, distinct from `DIAG-` by
+  construction: `DIAGC-001` invalid input (local refusal, no request sent); `DIAGC-002`
+  unauthorized (a `401`/`403` of the kube-apiserver: token refused, or no right on the aggregated
+  API); `DIAGC-003` unavailable (`503`, or a `404` without a recognized `{code, message}` body:
+  aggregated API unavailable or not registered); `DIAGC-004` unreachable (connection refused, DNS,
+  TLS, closed channel — a fixed message that never carries an URL); `DIAGC-005` timeout
+  (`DiagConfig::timeout`, applied around the whole send + body read); `DIAGC-006` bad response
+  (unexpected status, content type or body). A `{code, message}` whose code is outside the list is
+  a `DIAGC-006` too.
+
+Script-side, an error is a script failure carrying the error's `Display` — code included
+(`DIAGC-001`, `DIAG-002`, …). No message ever carries a token or an URL. The double
+`diag_mock_module(fixtures)` serves the same function from fixtures: see [mocking.md](mocking.md).
+
+### `bearer_client` — the "user token" case
+
+A separate, optional utility for the one case of a user's token:
+`vynil_core::diag::bearer_client(base, token)` clones the base `kube::Config`, **replaces** its
+`auth_info` entirely with the token (which drops the base's `token_file`, `exec`, `auth_provider`,
+client certificate and username/password), **empties** the base's `headers` — they can carry an
+identity (`Impersonate-User`, `X-Remote-User`, a hand-set `Authorization`), so they are cleared
+rather than filtered — and builds a new client with `kube::Client::try_from`. The base's URL, CA,
+timeouts, proxy and compression are kept — a legitimate header the host set in the base is therefore
+lost for this client (the proxy URL is kept as is; it can carry proxy credentials). `default_retry`
+is forced to `false` on the **copy** (never on the base), so `Unavailable` stays distinguishable.
+An empty token is refused (`DIAGC-001`), and the utility must be called in a tokio runtime: no
+runtime, or an invalid configuration, is a fixed-message error, never a panic.
+
+> **A per-request `Authorization` header is forbidden as the alternative**: kube's auth layer
+> overwrites it (`headers.insert(AUTHORIZATION, ..)`), so the base's identity would silently
+> prevail over the user's.
+
+The TLS configuration cost is the base's and is paid on every call; caching clients per token is
+the host's responsibility, out of scope.
+
+### Two constraints on the host of the core
+
+- **kube's retry.** The `kube::Config` of the received client carries `default_retry` (`true` by
+  default: kube replays 429, 503 and 504 with an exponential backoff). The core never works around
+  it: with retry active, a **persistent** `503` never reaches the core — it exhausts
+  `DiagConfig::timeout` and comes out as `Timeout` (`DIAGC-005`), never as `Unavailable`. To
+  distinguish `Unavailable`, the host sets `default_retry = false` on its client's `kube::Config`.
+- **A process-level rustls provider.** When several rustls providers are compiled
+  (`--all-features`), `kube::Client::try_from` panics until a process-level provider is installed:
+  neither the core nor `bearer_client` installs one — that is the host's job.
+
+**Rust (async).** `vynil_core::diag::DiagClient` is built by `DiagClient::new(client, config)` — no
+constructor without a client, no fallback to `Client::try_default` or to the crate's global `k8s`
+providers — and offers `async fn get_item(&self, kind, namespace, name, item) ->
+crate::Result<DiagResponse>`. `DiagResponse` carries `body`, `content_type`, `redactions`,
+`truncated` and `data`: the same five fields as the script map. The script face does not run under
+a `current_thread` runtime (an explicit error of the `rt::block_on` bridge); the async core does not
+carry that constraint.

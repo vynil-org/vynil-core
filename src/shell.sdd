@@ -297,6 +297,9 @@ Tasks:
     de ./shell.rs, liste d'entrées `pub(crate)` appelée par `host` sous la feature `shell`. Noms
     inchangés (`shell_run`, `shell_output`). Jumelle de « Fournir `core` et `host` » de ./engine.sdd,
     cochée dans le même commit.
+  [x] Rendre déterministe le test du Scenario « un filet de stderr sur sortie 0 » (CI rouge de #77) : un fil
+    sans subscriber qui découvre le callsite `warn!(err)` le premier met son intérêt en cache à « jamais ».
+    Correctif dans le seul harnais de test de ./shell.rs, sans `set_global_default`.
 
 Scenario: la table des portes compile la face Rust sans rhai et le câblage sous rhai plus shell
   Given la crate compilée par `cargo check --no-default-features`

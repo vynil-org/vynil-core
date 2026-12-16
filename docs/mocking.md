@@ -1,13 +1,14 @@
 # Mocking
 
-`vynil-core` ships a Rhai test double for each of its six network/cluster-facing modules: HTTP,
-`k8s`, OCI, `feeds`, `prometheus` and `loki`. Each mock re-registers (mostly) the same Rhai type
+`vynil-core` ships a Rhai test double for each of its seven network/cluster-facing modules: HTTP,
+`k8s`, OCI, `feeds`, `prometheus`, `loki` and `diag`. Each mock re-registers (mostly) the same Rhai type
 and function names as its real
 counterpart, in place of a live network call or cluster — `http_mock` and `k8s_mock` are backed by
 in-memory fixtures; `oci_mock` has no fixtures at all, every method returning a fixed canned value
 (section 3); `feeds_mock` serves feed bodies from fixtures with ETag / Last-Modified SIMULATED
 (section 4); `prometheus_mock` and `loki_mock` answer from fixtures keyed by query expression,
-with no configuration seen by the double or the script (sections 5, 6) — so a script written
+with no configuration seen by the double or the script (sections 5, 6); `diag_mock` serves
+responses — or errors — from fixtures keyed by kind / namespace / name / item (section 7) — so a script written
 against the real API can run against a mock in a unit test with
 little or no change. There is no Handlebars equivalent; mocking only applies to the Rhai side.
 
@@ -69,10 +70,10 @@ naming rule in
 qualified names, runs unmodified under the real module and under its double**: the production
 engine gets `http_module` / `k8s_module` / `oci_module` / `feeds_module`, the test engine gets
 `httpmock_module` / `k8s_mock_module` / `oci_mock_module` / `feeds_mock_module`, and the `.rhai`
-source is untouched. The same criterion holds for the two host-module doubles,
-`prometheus_mock_module` and `loki_mock_module` (sections 5, 6): they are modules only — no
+source is untouched. The same criterion holds for the three host-module doubles,
+`prometheus_mock_module`, `loki_mock_module` and `diag_mock_module` (sections 5, 6, 7): they are modules only — no
 registrar, mirroring the host-module shape of the real modules — registered under the name the
-host chose for `prometheus_module` / `loki_module`.
+host chose for `prometheus_module` / `loki_module` / `diag_module`.
 
 The one exception is the accepted holes of the `http` double: `http::get_yaml`,
 `http::json_subset` and `http::json_equal` are **not** registered by `httpmock_module`
@@ -347,3 +348,46 @@ module and under this double, and returns the same form.
 - The configuration is invisible: no URL, no tenant, no token — and no network and no `tokio` are
   ever touched, so the `max_lines` capping, byte ceilings and streaming of the kernel are not
   exercised under the double.
+
+---
+
+## 7. `diag_mock` — feature `diag` (needs `diag` and `rhai`)
+
+```rust
+pub fn diag_mock_module(fixtures: Vec<DiagFixture>) -> Module
+
+pub struct DiagFixture {
+    pub kind: String,      // matched against the script's `kind`, short form or plural
+    pub namespace: String,
+    pub name: String,
+    pub item: String,
+    pub outcome: Result<DiagResponse, DiagError>,  // served for the match: the response, or the error
+}
+```
+
+A module-only double (no registrar on either side): register it under the name the host chose for
+`diag_module`.
+
+### Registered surface
+
+The same single function, `get_item`, with the same name, the same accepted argument forms (the
+short forms `tenant` / `service` / `system` included) and the same output shape
+`{ body, content_type, redactions, truncated, data }`. The local validation runs first, **without
+consulting the fixtures**: an unknown `kind` or `item`, an invalid `namespace` or `name` fails as
+`DIAGC-001`, exactly as under the real module. One and the same script in qualified names
+(`diag::get_item("tenant", "ns1", "inst", "agentlog")`) runs unchanged under the real module and
+under this double, and returns the same form — for a `Json` item, a `Yaml` item and an empty body
+alike.
+
+### Gaps vs. the real module
+
+- Responses come from **fixtures keyed by the four arguments**: the fixture's `kind` is normalized
+  like the script's (short or plural form on either side), then the four fields are compared
+  exactly.
+- A call with no matching fixture fails as the server error `DIAG-002` — like the real server for
+  an absent instance.
+- A fixture's `outcome` is a `Result`: an `Err(..)` serves that error under its own code (server
+  `DIAG-…` and client `DIAGC-…` alike).
+- No network and no `tokio` are ever touched, and the double sees no `kube::Client`, no
+  configuration, no token and no URL — so the streaming, bounded reads (`max_bytes`, `keep`,
+  `truncated`) and the timeout of the real client are not exercised under the double.
