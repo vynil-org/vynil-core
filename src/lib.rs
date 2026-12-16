@@ -27,9 +27,9 @@
 //! | `password` | ❌ | Auto-wires `gen_password` / `gen_password_alphanum` into `new_bare` and registers the Handlebars helpers; the Rhai glue itself compiles under `rhai` alone (opt-in to avoid name collisions) |
 //! | `metadata` | ❌ | Rhai introspection metadata: `///` comments + parameter names on registered script functions, consumed by `gen_fn_signatures` / `gen_fn_metadata_to_json`. Implies `rhai` |
 //! | `rt` | ❌ | async → sync bridge `rt::block_on` for consumers; pulls `tokio`; does not imply `rhai` |
-//! | `query_client` | ❌ | Shared read kernel of the protocol clients (`query_client::QueryClient`, `QueryClientConfig`, `QueryError`, public types): host-configured client, bounded streaming reads, auto step, typed errors. Enabled by `prometheus` or `loki`, which imply it. Implies `http`, `rt` and `rhai` |
-//! | `prometheus` | ❌ | Read connector for Prometheus-compatible APIs (`prometheus::prometheus_module` + `prometheus_mock::prometheus_mock_module`, async Rust client `prometheus::PrometheusClient`): a host module over the `query_client` kernel — the host configures the client, scripts only query. Implies `query_client` |
-//! | `loki` | ❌ | Read connector for Loki (`loki::loki_module` + `loki_mock::loki_mock_module`, async Rust client `loki::LokiClient`): a host module over the `query_client` kernel, same principle as `prometheus`, no shared code with it. Implies `query_client` |
+//! | `query_client` | ❌ | Shared read kernel of the protocol clients (`query_client::QueryClient`, `QueryClientConfig`, `QueryError`, public types): host-configured client, bounded streaming reads, auto step, typed errors. Enabled by `prometheus` or `loki`, which imply it. Implies `http` and `rt`, not `rhai` — pure Rust (issue #78) |
+//! | `prometheus` | ❌ | Read connector for Prometheus-compatible APIs: the Rust core (`prometheus::PrometheusClient`, `prometheus::SeriesResult`) stands under `prometheus` alone; the Rhai face (`prometheus::prometheus_module`, the `to_rhai_map` conversions, `prometheus_mock::prometheus_mock_module`) needs `rhai` too. Implies `query_client` |
+//! | `loki` | ❌ | Read connector for Loki: the Rust core (`loki::LokiClient`, `loki::LogsResult`, `loki::Direction`) stands under `loki` alone; the Rhai face (`loki::loki_module`, the `to_rhai_map` conversions, `loki_mock::loki_mock_module`) needs `rhai` too. Same principle as `prometheus`, no shared code with it. Implies `query_client` |
 //! | `diag` | ❌ | Read client of the vynil instances diagnostic API (`diag::DiagClient`, `diag::bearer_client`, host module `diag::diag_module` + `diag_mock`): the host provides the identity (the `kube::Client`), the script only queries; GET-only, bounded streaming reads, typed errors with stable codes. Implies `rt`; the host module `diag::diag_module` and the double `diag_mock` need `rhai` too — the Rust core (`diag::DiagClient`, `diag::bearer_client`) does not |
 //! | `feeds` | ❌ | RSS/Atom feed reading (`feeds::feed_read` / `feeds::feed_poll` + `feeds_mock`, feed-rs based; async Rust client `feeds::FeedClient`). Implies `http`, `rt` and `rhai` |
 //!
@@ -488,28 +488,32 @@ pub mod query_client;
 
 #[cfg(feature = "prometheus")]
 #[cfg_attr(docsrs, doc(cfg(feature = "prometheus")))]
-/// Read connector for Prometheus-compatible APIs ([`prometheus::prometheus_module`]): a HOST
-/// module over the [`query_client`] kernel — the host configures the client and registers the
-/// module under the name it chooses; scripts only pass the query and the time range. Rust callers
-/// get the async client [`prometheus::PrometheusClient`] on the same kernel.
+/// Read connector for Prometheus-compatible APIs: the Rust core ([`prometheus::PrometheusClient`],
+/// [`prometheus::SeriesResult`]) stands under `prometheus` alone; the Rhai face (the host module
+/// `prometheus::prometheus_module`, compiled under `prometheus` AND `rhai` only) is a HOST module
+/// over the [`query_client`] kernel — the host configures the client and registers the module
+/// under the name it chooses; scripts only pass the query and the time range.
 pub mod prometheus;
-#[cfg(feature = "prometheus")]
-#[cfg_attr(docsrs, doc(cfg(feature = "prometheus")))]
+#[cfg(all(feature = "prometheus", feature = "rhai"))]
+#[cfg_attr(docsrs, doc(cfg(all(feature = "prometheus", feature = "rhai"))))]
 /// Fixture-driven double of the `prometheus` host module ([`prometheus_mock::prometheus_mock_module`]):
-/// same function names and same output shape, no network.
+/// same function names and same output shape, no network. Needs `prometheus` AND `rhai` — a
+/// Rhai-only test double; the Rust core of `prometheus` stands alone under `prometheus` only.
 pub mod prometheus_mock;
 
 #[cfg(feature = "loki")]
 #[cfg_attr(docsrs, doc(cfg(feature = "loki")))]
-/// Read connector for Loki ([`loki::loki_module`]): a HOST module over the [`query_client`]
-/// kernel — the host configures the client and registers the module under the name it chooses;
-/// scripts only pass the LogQL query, the time range, the line limit and the direction. Rust
-/// callers get the async client [`loki::LokiClient`] on the same kernel.
+/// Read connector for Loki: the Rust core ([`loki::LokiClient`], [`loki::LogsResult`]) stands
+/// under `loki` alone; the Rhai face (the host module `loki::loki_module`, compiled under `loki`
+/// AND `rhai` only) is a HOST module over the [`query_client`] kernel — the host configures the
+/// client and registers the module under the name it chooses; scripts only pass the LogQL query,
+/// the time range, the line limit and the direction.
 pub mod loki;
-#[cfg(feature = "loki")]
-#[cfg_attr(docsrs, doc(cfg(feature = "loki")))]
+#[cfg(all(feature = "loki", feature = "rhai"))]
+#[cfg_attr(docsrs, doc(cfg(all(feature = "loki", feature = "rhai"))))]
 /// Fixture-driven double of the `loki` host module ([`loki_mock::loki_mock_module`]): same
-/// function name and same output shape, no network.
+/// function name and same output shape, no network. Needs `loki` AND `rhai` — a Rhai-only test
+/// double; the Rust core of `loki` stands alone under `loki` only.
 pub mod loki_mock;
 
 #[cfg(feature = "diag")]
