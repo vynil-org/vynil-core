@@ -176,9 +176,11 @@ impl fmt::Display for ServerCode {
 ///
 /// The server's errors ([`Self::Server`]) are separated from the ones raised BEFORE the server,
 /// without comparing strings: the codes `DIAGC-001` to `DIAGC-006` are distinct by construction
-/// from the server's `DIAG-…`. No Display ever embeds a token, a credential-bearing URL or the
-/// Display of a [`kube::Error`] (it can carry the URL).
+/// from the server's `DIAG-…`. No Display ever embeds the Display of a [`kube::Error`] (it can carry
+/// the URL), and with a client built by `kube` none embeds a token or a credential-bearing URL. The
+/// `tower` layers a host writes itself are responsible for the text of their own errors.
 #[derive(thiserror::Error, Clone, Debug)]
+#[non_exhaustive]
 pub enum DiagError {
     /// A non-2xx response whose body is a JSON `{code, message}` with a known `DIAG-…` code: an
     /// error OF THE DIAGNOSTIC SERVER, its code, status and message preserved.
@@ -214,16 +216,30 @@ pub enum DiagError {
         message: String,
     },
     /// The source could not be reached — connection refused, DNS, TLS, closed channel
-    /// (`DIAGC-004`). FIXED message: the Display of a [`kube::Error`] is never reproduced, it can
-    /// embed the URL.
-    #[error("DIAGC-004 diagnostic source unreachable")]
-    Unreachable,
+    /// (`DIAGC-004`). The Display of a [`kube::Error`] is never reproduced (it can embed the
+    /// URL): `cause` is the Display of the DEEPEST source of its `source()` chain, bounded to
+    /// 512 characters, or one of the fixed labels `unreachable_cause` computes (`authentication
+    /// failed`, `details withheld`, `transport error`).
+    #[error("DIAGC-004 diagnostic source unreachable: {cause}")]
+    Unreachable {
+        /// The cause of the unreachable source: the Display of the deepest source of the
+        /// transport error's chain, bounded to 512 characters on a char boundary — or a fixed
+        /// label. Never the Display of a [`kube::Error`] itself.
+        cause: String,
+    },
     /// The global deadline elapsed, during send or body read (`DIAGC-005`).
     #[error("DIAGC-005 diagnostic request timed out")]
     Timeout,
-    /// A response of unexpected shape: status, content type or body (`DIAGC-006`). Never a panic.
-    #[error("DIAGC-006 unexpected response: {0}")]
-    BadResponse(String),
+    /// A response of unexpected shape: status, content type or body (`DIAGC-006`). Never a
+    /// panic.
+    #[error("DIAGC-006 unexpected response: {message}")]
+    BadResponse {
+        /// The HTTP status: [`Some`] as soon as a response was received (2xx included),
+        /// [`None`] otherwise (issue #81).
+        status: Option<u16>,
+        /// What was unexpected about the response.
+        message: String,
+    },
 }
 
 /// Maximum number of bytes read from a non-2xx body to try the server's `{code, message}`.
@@ -286,9 +302,12 @@ impl DiagClient {
             .uri(path.as_str())
             .body(kube::client::Body::empty())
             .map_err(|_| {
-                crate::Error::from(DiagError::BadResponse(
-                    "cannot build the diagnostic request".to_string(),
-                ))
+                // La requête n'a pas pu être construite : aucune réponse reçue, le statut
+                // vaut `None` (diag.sdd, `Must` « Porter le statut HTTP », issue #81).
+                crate::Error::from(DiagError::BadResponse {
+                    status: None,
+                    message: "cannot build the diagnostic request".to_string(),
+                })
             })?;
         // Le délai couvre l'ENSEMBLE envoi + lecture du corps (diag.sdd, `Must`).
         match tokio::time::timeout(self.config.timeout, self.exchange(request)).await {
@@ -300,14 +319,14 @@ impl DiagClient {
     /// Envoi brut par `client.send` (le statut n'est pas contrôlé par kube sur cette voie — c'est
     /// ici qu'il est lu), puis lecture bornée du corps ou erreur typée du statut.
     async fn exchange(&self, request: http::Request<kube::client::Body>) -> crate::Result<DiagResponse> {
-        // Un échec du transport (connexion refusée, DNS, TLS, canal fermé) est `Unreachable` avec
-        // un message FIXE : le Display d'un kube::Error n'est JAMAIS repris, il peut embarquer
-        // l'URL (diag.sdd, `Must`).
-        let response = self
-            .client
-            .send(request)
-            .await
-            .map_err(|_transport| crate::Error::from(DiagError::Unreachable))?;
+        // Un échec du transport (connexion refusée, DNS, TLS, canal fermé) est `Unreachable`
+        // portant la cause de la chaîne source : le Display d'un kube::Error n'est JAMAIS
+        // repris, il peut embarquer l'URL (diag.sdd, `Must`).
+        let response = self.client.send(request).await.map_err(|transport| {
+            crate::Error::from(DiagError::Unreachable {
+                cause: unreachable_cause(&transport),
+            })
+        })?;
         let status = response.status();
         if status.is_success() {
             self.read_success(response).await
@@ -324,15 +343,19 @@ impl DiagClient {
         &self,
         response: http::Response<kube::client::Body>,
     ) -> crate::Result<DiagResponse> {
+        // Une réponse 2xx a été reçue : son statut est porté par tout `BadResponse` ultérieur
+        // (diag.sdd, `Must` « Porter le statut HTTP », issue #81).
+        let status = response.status().as_u16();
         let headers = response.headers();
         let content_type = headers
             .get(http::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .and_then(parse_content_type)
             .ok_or_else(|| {
-                crate::Error::from(DiagError::BadResponse(
-                    "missing or unsupported Content-Type".to_string(),
-                ))
+                crate::Error::from(DiagError::BadResponse {
+                    status: Some(status),
+                    message: "missing or unsupported Content-Type".to_string(),
+                })
             })?;
         let redactions = headers
             .get("X-Diag-Redactions")
@@ -379,8 +402,10 @@ impl DiagClient {
                     }
                 }
                 None => break,
-                Some(Err(_transport)) => {
-                    return Err(crate::Error::from(DiagError::Unreachable));
+                Some(Err(transport)) => {
+                    return Err(crate::Error::from(DiagError::Unreachable {
+                        cause: unreachable_cause(&transport),
+                    }));
                 }
             }
         }
@@ -407,8 +432,8 @@ impl DiagClient {
             None
         } else {
             match content_type {
-                ContentType::Json => Some(parse_json_body(&kept)?),
-                ContentType::Yaml => Some(parse_yaml_body(&kept)?),
+                ContentType::Json => Some(parse_json_body(&kept, status)?),
+                ContentType::Yaml => Some(parse_yaml_body(&kept, status)?),
                 ContentType::Text => None,
             }
         };
@@ -438,9 +463,10 @@ impl DiagClient {
                         .unwrap_or_default()
                         .to_string(),
                 },
-                None => {
-                    DiagError::BadResponse(format!("server error code {code:?} is not a known DIAG code"))
-                }
+                None => DiagError::BadResponse {
+                    status: Some(status),
+                    message: format!("server error code {code:?} is not a known DIAG code"),
+                },
             };
         }
         // Pas de corps `{code, message}` reconnu : le statut décide. C'est le CORPS, jamais le
@@ -455,7 +481,10 @@ impl DiagClient {
                 status,
                 message: status_message(&raw),
             },
-            _ => DiagError::BadResponse(format!("server returned HTTP {status}")),
+            _ => DiagError::BadResponse {
+                status: Some(status),
+                message: format!("server returned HTTP {status}"),
+            },
         }
     }
 }
@@ -481,6 +510,46 @@ async fn read_error_body(mut body: kube::client::Body) -> Vec<u8> {
         }
     }
     raw
+}
+
+/// The `cause` of [`DiagError::Unreachable`] (issue #81): the `Display` of the DEEPEST source
+/// of the transport error's `std::error::Error::source` chain — the chain UNDER the transport
+/// error, never its own Display (it can embed the URL). Two exceptions render a FIXED label: a
+/// chain passing through a kube authentication error (`authentication failed` — the output of
+/// an `exec` plugin can carry a token) and a text containing `://` (`details withheld`). A
+/// chain without source renders `transport error`. The text is bounded to 512 characters on a
+/// char boundary.
+fn unreachable_cause(error: &(dyn std::error::Error + 'static)) -> String {
+    // Une erreur d'authentification de kube quelque part dans la chaîne : libellé FIXE — la
+    // sortie d'un plugin `exec` peut porter un jeton (diag.sdd, `Must`). Le downcast porte sur
+    // CHAQUE maillon, ce qui couvre `kube::Error::Auth` comme l'erreur boxée dans
+    // `kube::Error::Service` (la chaîne est parcourue whole).
+    let mut deepest: Option<&(dyn std::error::Error + 'static)> = None;
+    let mut link = Some(error);
+    while let Some(current) = link {
+        if current.downcast_ref::<kube::client::AuthError>().is_some() {
+            return "authentication failed".to_string();
+        }
+        match current.source() {
+            Some(next) => {
+                deepest = Some(next);
+                link = Some(next);
+            }
+            None => link = None,
+        }
+    }
+    // Chaîne sans source : libellé FIXE.
+    let Some(deepest) = deepest else {
+        return "transport error".to_string();
+    };
+    // Le Display de la source la plus profonde — la chaîne SOUS l'erreur de transport, jamais
+    // son propre Display (il peut embarquer l'URL). Un texte à URL est masqué.
+    let text = deepest.to_string();
+    if text.contains("://") {
+        return "details withheld".to_string();
+    }
+    // Borné à 512 caractères sur une frontière de caractère.
+    text.chars().take(512).collect()
 }
 
 /// Le `message` d'un corps `Status` Kubernetes, borné à 512 caractères ; tout autre corps ne
@@ -616,22 +685,27 @@ fn parse_redactions(value: &str) -> Option<Redactions> {
     }
 }
 
-fn parse_json_body(body: &[u8]) -> crate::Result<serde_json::Value> {
+fn parse_json_body(body: &[u8], status: u16) -> crate::Result<serde_json::Value> {
     serde_json::from_slice(body).map_err(|error| {
-        crate::Error::from(DiagError::BadResponse(format!(
-            "JSON body is not valid JSON: {error}"
-        )))
+        crate::Error::from(DiagError::BadResponse {
+            status: Some(status),
+            message: format!("JSON body is not valid JSON: {error}"),
+        })
     })
 }
 
-fn parse_yaml_body(body: &[u8]) -> crate::Result<serde_json::Value> {
+fn parse_yaml_body(body: &[u8], status: u16) -> crate::Result<serde_json::Value> {
     let text = std::str::from_utf8(body).map_err(|_| {
-        crate::Error::from(DiagError::BadResponse("YAML body is not valid UTF-8".to_string()))
+        crate::Error::from(DiagError::BadResponse {
+            status: Some(status),
+            message: "YAML body is not valid UTF-8".to_string(),
+        })
     })?;
     crate::yaml::yaml_str_to_json(text).map_err(|error| {
-        crate::Error::from(DiagError::BadResponse(format!(
-            "YAML body is not valid YAML: {error}"
-        )))
+        crate::Error::from(DiagError::BadResponse {
+            status: Some(status),
+            message: format!("YAML body is not valid YAML: {error}"),
+        })
     })
 }
 
@@ -952,6 +1026,7 @@ pub(crate) use script::{Backend, MockEntry, set_get_item_fn};
 mod tests {
     use super::*;
     #[cfg(feature = "rhai")] use rhai::{Dynamic, Engine, Module};
+    use rustls::pki_types::pem::PemObject;
     use serde_json::json;
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
@@ -1005,9 +1080,9 @@ mod tests {
             DiagError::InvalidInput(_) => "DIAGC-001",
             DiagError::Unauthorized { .. } => "DIAGC-002",
             DiagError::Unavailable { .. } => "DIAGC-003",
-            DiagError::Unreachable => "DIAGC-004",
+            DiagError::Unreachable { .. } => "DIAGC-004",
             DiagError::Timeout => "DIAGC-005",
-            DiagError::BadResponse(_) => "DIAGC-006",
+            DiagError::BadResponse { .. } => "DIAGC-006",
             DiagError::Server { .. } => return false,
         };
         expected == code && err.to_string().contains(code)
@@ -1811,6 +1886,59 @@ mod tests {
     }
 
     // ══════════════════════════════════════════════════════════════════════
+    // Scenario « statut d'une réponse inattendue »
+    // ══════════════════════════════════════════════════════════════════════
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn scenario_statut_dune_reponse_inattendue() {
+        let server = MockServer::start().await;
+        // 500 sans corps `DIAG-…` : BadResponse portant le statut reçu.
+        Mock::given(method("GET"))
+            .and(path(path_of("s500", "tenantinstances", "inst", "state")))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        // 200 sans Content-Type : une réponse a été reçue — 2xx compris — le statut est
+        // porté aussi.
+        Mock::given(method("GET"))
+            .and(path(path_of("s200", "tenantinstances", "inst", "state")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"corps sans type".to_vec()))
+            .mount(&server)
+            .await;
+        let client = diag_client(&server);
+
+        let err = client
+            .get_item("tenant", "s500", "inst", "state")
+            .await
+            .expect_err("500 sans corps DIAG-…");
+        match &err {
+            crate::Error::Diag(DiagError::BadResponse { status, .. }) => {
+                assert_eq!(*status, Some(500), "statut porté dès qu'une réponse est reçue");
+            }
+            other => panic!("BadResponse attendu, rendu : {other:?}"),
+        }
+        assert!(
+            err.to_string().contains("DIAGC-006"),
+            "code client stable, rendu : {err}"
+        );
+
+        let err = client
+            .get_item("tenant", "s200", "inst", "state")
+            .await
+            .expect_err("200 sans Content-Type");
+        match &err {
+            crate::Error::Diag(DiagError::BadResponse { status, .. }) => {
+                assert_eq!(*status, Some(200), "2xx compris : la réponse a été reçue");
+            }
+            other => panic!("BadResponse attendu, rendu : {other:?}"),
+        }
+        assert!(
+            err.to_string().contains("DIAGC-006"),
+            "code client stable, rendu : {err}"
+        );
+    }
+
+    // ══════════════════════════════════════════════════════════════════════
     // Scenario « source injoignable sans fuite d'URL »
     // ══════════════════════════════════════════════════════════════════════
 
@@ -1844,6 +1972,318 @@ mod tests {
                 "fuite {needle:?} dans le Debug : {debugged}"
             );
         }
+    }
+
+    // ══════════════════════════════════════════════════════════════════════
+    // Scenario « la cause distingue les échecs de transport »
+    // ══════════════════════════════════════════════════════════════════════
+
+    /// PEM d'un certificat AUTO-SIGNÉ (CN=diag-tls-test, RSA 2048, SAN `localhost` +
+    /// `127.0.0.1`, valide jusqu'en 2126), généré UNE fois avec la CLI openssl :
+    /// `openssl req -x509 -newkey rsa:2048 -nodes -days 36500 -subj "/CN=diag-tls-test"
+    /// -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"`. Aucune autorité connue du
+    /// client (racines du système) ne le signe : la vérification de la chaîne échoue —
+    /// Scenario « la cause distingue les échecs de transport » (issue #81). Constante de
+    /// test uniquement, jamais de code de production.
+    const TLS_TEST_CERT_PEM: &str = r"-----BEGIN CERTIFICATE-----
+MIIDLzCCAhegAwIBAgIUXVzCtTC66UfkApZo3IjvAPKrMMMwDQYJKoZIhvcNAQEL
+BQAwGDEWMBQGA1UEAwwNZGlhZy10bHMtdGVzdDAgFw0yNjEyMTYxMjI3MTlaGA8y
+MTI2MTEyMjEyMjcxOVowGDEWMBQGA1UEAwwNZGlhZy10bHMtdGVzdDCCASIwDQYJ
+KoZIhvcNAQEBBQADggEPADCCAQoCggEBAPoPNtOiZI6ASk0bRPJKB4v5olGXmobr
+OWHgqgSIP+oMVVReFfstmWRC2YsgIPWnnTSJZP64LD6/a6uJYvgvFaVE1ue/GPt7
+yHZrJqrz7Qca3VVipqG4d9MAJqLWCC00Wc1TtviBoJyKxursZIH5mE0so51Dz4V6
+OqEaABck93zrZzi0ma6tc77mU1DsXnEV9W6dRtxw8odcdy9q/Qro4snBjtI6mayW
+Y98BS1MulVUCJBHcJI5RD8w2vC1HmwWhyBhCk86dKPKvaQgrzA8P4+CsaQL9+NwY
+eNbdId2fWLtn2/Wyq8nmOp7y+xN7Z3U9F+57vOdfYzZZO3Gg6+VrOAECAwEAAaNv
+MG0wHQYDVR0OBBYEFGwXaNe+eiX+CjQFNSqRV+3b/JlGMB8GA1UdIwQYMBaAFGwX
+aNe+eiX+CjQFNSqRV+3b/JlGMA8GA1UdEwEB/wQFMAMBAf8wGgYDVR0RBBMwEYIJ
+bG9jYWxob3N0hwR/AAABMA0GCSqGSIb3DQEBCwUAA4IBAQCLN3SIRpRz6VJTS9qq
+qoqLaqPraS537/zA+eWPzuEzWT/RrrPs/nDJHDwfYhto2rVPYEP5f+mZA4tWCxHD
+OX0mZ8Ou6A4Q4+iOHNT4fQIUQCnkla/69M20Iz2OAyapLnvN8h1UVvstXohtn9hb
+xn+JH5PkyStogLoL3JIetFPNMp1XDOpPlzSoBANwDMurm9GJ042Tzo1Tlxu6q+Sj
+dPjpjQCWIrflilix6qhMIWbOApmiCbzh/P1DdE0pQ+CXnvhzRQ0QJthDvFElvnpI
+XrNIfHHEIy0uENvr5MTuW6cv3ET0gIfIT0Y0lgWRiespnhRsLRH4juKdvbN+mbk6
+dO8n
+-----END CERTIFICATE-----";
+
+    /// Clé privée PKCS#8 du certificat ci-dessus (même génération openssl).
+    const TLS_TEST_KEY_PEM: &str = r"-----BEGIN PRIVATE KEY-----
+MIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQD6DzbTomSOgEpN
+G0TySgeL+aJRl5qG6zlh4KoEiD/qDFVUXhX7LZlkQtmLICD1p500iWT+uCw+v2ur
+iWL4LxWlRNbnvxj7e8h2ayaq8+0HGt1VYqahuHfTACai1ggtNFnNU7b4gaCcisbq
+7GSB+ZhNLKOdQ8+FejqhGgAXJPd862c4tJmurXO+5lNQ7F5xFfVunUbccPKHXHcv
+av0K6OLJwY7SOpmslmPfAUtTLpVVAiQR3CSOUQ/MNrwtR5sFocgYQpPOnSjyr2kI
+K8wPD+PgrGkC/fjcGHjW3SHdn1i7Z9v1sqvJ5jqe8vsTe2d1PRfue7znX2M2WTtx
+oOvlazgBAgMBAAECggEAK2Sr/j5SRmNPYYGPrZ74n8r+ZrvQ+kREBS7sOhSdyMMC
+pL0eAeRIF9y87RZyecawMl98WfKCZRIpQE97T/e1wSQIyhcAohV5NEmEYIqrUX4R
+NiHEKlC9ZG2EhuHu8c9BnS6/k/DEux2fBsHmcCKs0gmiy+XqU26iUXYWWW3WD8Rf
+KKpWQTCjVOpYcCdXcO1up2PjLwS6DfBTzLLuZYvTZAJSwKoSfY2njI5nKnM+3zGB
+FKu3zLE4K9D+P89bGg2R4UAyuvmEwg0Mb+cfQou+m1Wie9grNcaiXpVnCdT7Kkj7
+G92DzF8c27qc27+RAgh8trY2nQLSl8s5IvGKck61JQKBgQD/HAAK9uY/ulPWsX/y
+1WihlyINhAfwCg1kWmUqRer1Ur/uJ7hpjSqra+MJX/YeS5NQEAqtCK3oNde8J12v
+LXR08jdnZwFcb6S49fBna77lC3Uxit/62NvasXC2/RsLFfaKftUxAJqiIgE2udsW
+piewrXHJIVa7ORwITH24FEDsDQKBgQD67rNgpSGNUEk7Qm8riHqa6k3qWryCPD8d
+QO4kBQiH/PVPC5Yt0AlD7BUEleypPyT6ZNUv9CNiuF/R+lGapFDemJyk+EB814xm
+0E3+cdQC2tCy/6bYilszKxtVe05XZfj6D8igSOlsstKWuE4E5zQAA2n2CsIUXcnS
+LJFC+x1axQKBgBsdqMuBjtu7PGoXl9gB4ws5+z6giA91ohLGoPYrVFwbHZd81Vcy
+0BREdW9rqcdylQfvjJLz1zhVcMbpEEYseLJthIITKsveeg3G5nS3uSSzYRORBVmu
+b0ABmE96+8Lj5L632IVK4STWpHZiruzrYFChPvT3/DYOTfJ73ukQDg6JAoGANR4s
+aIvsI07YgavZfpygX4Szw6U7fFImhhnFj2hlWuwIPZhVTRNZssAZ3uOhul38hOit
+XD5Q80fWOMvFVHfuCoDBwAYxGHxEY0s7B16vI3+QaCPH/NSk45r/aUP13HhgkQag
+UJW+m9zqyS7wjQcoMcyHNKcoWElWPKBki4o+t4UCgYB0lF7Rbj10bri1JmjZXFE8
+diHaxBJs48sY/g6VNtm9ghH1PWu89ehvH+6bgN2ALJD7CuiSP/Z+zkYOhtyxh0mR
+9OprSSjt2XGxNPCrc6oyOq9Ym6Ptnd672mM0tUHIzeyCCv4cC9JN9YY2juzh4Dxn
+f1oHarAeFQdfT3pwGuFg9A==
+-----END PRIVATE KEY-----";
+
+    /// Faux serveur TLS : accepte UNE connexion, lit le `ClientHello` en octets bruts, répond
+    /// `ServerHello` + certificat auto-signé via `rustls::ServerConnection`, puis se tait.
+    /// Le client refuse le certificat pendant la vérification de la chaîne ; la requête
+    /// n'aboutit jamais. Rend l'adresse du serveur.
+    async fn spawn_untrusted_tls_server() -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind du faux serveur TLS");
+        let addr = listener.local_addr().expect("adresse du faux serveur TLS");
+        install_provider_once();
+        let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
+            rustls::pki_types::CertificateDer::pem_slice_iter(TLS_TEST_CERT_PEM.as_bytes())
+                .collect::<Result<Vec<_>, _>>()
+                .expect("certificat PEM de test");
+        assert!(!certs.is_empty(), "le PEM de test porte au moins un certificat");
+        let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(TLS_TEST_KEY_PEM.as_bytes())
+            .expect("clé PEM de test");
+        let server_config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .expect("config TLS de test");
+        tokio::spawn(async move {
+            let Ok((mut stream, _peer)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut conn) = rustls::ServerConnection::new(std::sync::Arc::new(server_config)) else {
+                return;
+            };
+            let mut raw = [0u8; 16 * 1024];
+            loop {
+                let read = tokio::io::AsyncReadExt::read(&mut stream, &mut raw).await;
+                let Ok(count) = read else {
+                    return;
+                };
+                if count == 0 {
+                    return;
+                }
+                let mut input: &[u8] = &raw[..count];
+                if conn.read_tls(&mut input).is_err() || conn.process_new_packets().is_err() {
+                    return;
+                }
+                let mut flight = Vec::new();
+                if conn.write_tls(&mut flight).is_err() || flight.is_empty() {
+                    continue;
+                }
+                if tokio::io::AsyncWriteExt::write_all(&mut stream, &flight)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                // Vol envoyé : le client refusera le certificat auto-signé — jamais de
+                // réponse HTTP, la connexion meurt avec le client.
+                return;
+            }
+        });
+        addr
+    }
+
+    /// La `cause` d'une erreur [`DiagError::Unreachable`] attendue (`DIAGC-004`).
+    fn unreachable_of(err: &crate::Error) -> String {
+        match err {
+            crate::Error::Diag(DiagError::Unreachable { cause }) => cause.clone(),
+            other => panic!("Unreachable attendu, rendu : {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn scenario_cause_distingue_les_echecs_de_transport() {
+        // (a) Port fermé : la connexion est refusée. URL de base À IDENTIFIANTS — aucune
+        // cause ne doit les reprendre.
+        let mut config = kube::Config::new(
+            "https://user:pass@127.0.0.1:1"
+                .parse()
+                .expect("uri aux identifiants"),
+        );
+        config.auth_info.token = Some(secrecy::SecretString::new("jeton-secret".into()));
+        let client = DiagClient::new(kube_client_from(config), DiagConfig::default());
+        let err = client
+            .get_item("tenant", "ns1", "inst", "state")
+            .await
+            .expect_err("source injoignable (port fermé)");
+        let cause_closed = unreachable_of(&err);
+
+        // (b) Serveur TLS dont le certificat n'est signé par aucune autorité connue du
+        // client : la vérification de la chaîne échoue. URL de base à identifiants aussi.
+        let addr = spawn_untrusted_tls_server().await;
+        let mut config = kube::Config::new(
+            format!("https://user:pass@{addr}")
+                .parse()
+                .expect("uri TLS aux identifiants"),
+        );
+        config.auth_info.token = Some(secrecy::SecretString::new("jeton-secret".into()));
+        let client = DiagClient::new(kube_client_from(config), DiagConfig {
+            timeout: Duration::from_secs(10),
+            ..DiagConfig::default()
+        });
+        let err = client
+            .get_item("tenant", "ns1", "inst", "state")
+            .await
+            .expect_err("certificat inconnu du client");
+        let cause_tls = unreachable_of(&err);
+
+        // Les deux erreurs sont `Unreachable` et leurs causes DIFFÈRENT ; la seconde nomme
+        // le certificat.
+        assert_ne!(
+            cause_closed, cause_tls,
+            "les causes distinguent les deux échecs de transport"
+        );
+        assert!(
+            cause_tls.contains("certificate"),
+            "la cause du serveur TLS nomme le certificat : {cause_tls:?}"
+        );
+        // Aucune cause ne contient l'URL ni le jeton — y compris avec une URL de base à
+        // identifiants (les deux cas portent `user:pass@…`).
+        for cause in [&cause_closed, &cause_tls] {
+            for needle in ["://", "user", "pass", "127.0.0.1", "jeton-secret"] {
+                assert!(
+                    !cause.contains(needle),
+                    "fuite {needle:?} dans la cause : {cause:?}"
+                );
+            }
+        }
+    }
+
+    // ══════════════════════════════════════════════════════════════════════
+    // Scenario « cause d'authentification et texte à URL masqués » — la fonction
+    // privée `unreachable_cause` est testée SANS réseau : des chaînes d'erreur
+    // composites suffisent.
+    // ══════════════════════════════════════════════════════════════════════
+
+    /// Erreur de test au texte arbitraire : compose des chaînes d'erreur sans réseau.
+    #[derive(Debug)]
+    struct TextError(String);
+
+    impl fmt::Display for TextError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(&self.0)
+        }
+    }
+
+    impl std::error::Error for TextError {}
+
+    /// Enveloppe de test : une erreur dont la `source` est `inner`, pour composer des
+    /// chaînes d'erreur à plusieurs maillons. Son propre Display est FIXE — il ne doit
+    /// jamais être repris (c'est la chaîne SOUS l'erreur de transport qui rend).
+    #[derive(Debug)]
+    struct WrappedError {
+        inner: Box<dyn std::error::Error + Send + Sync>,
+    }
+
+    impl fmt::Display for WrappedError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("transport failed")
+        }
+    }
+
+    impl std::error::Error for WrappedError {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&*self.inner)
+        }
+    }
+
+    #[test]
+    fn scenario_cause_authentification_et_texte_url_masques() {
+        // Chaîne passant par une erreur d'authentification de kube dont le texte porte un
+        // jeton : la sortie d'un plugin `exec` peut porter un jeton — libellé FIXE, jamais
+        // le texte. Les DEUX formes de kube sont couvertes : `kube::Error::Auth` comme
+        // l'erreur boxée dans `kube::Error::Service`.
+        let secret = "exec plugin output: SECRET-TOKEN-XYZ";
+        let error = kube::Error::Auth(kube::client::AuthError::AuthExec(secret.to_string()));
+        assert_eq!(
+            unreachable_cause(&error),
+            "authentication failed",
+            "kube::Error::Auth : libellé fixe"
+        );
+        let error = kube::Error::Service(Box::new(kube::client::AuthError::AuthExec(secret.to_string())));
+        assert_eq!(
+            unreachable_cause(&error),
+            "authentication failed",
+            "erreur d'authentification boxée dans kube::Error::Service : libellé fixe"
+        );
+        // Sous une erreur de transport enveloppante : la chaîne entière est parcourue.
+        let error = WrappedError {
+            inner: Box::new(kube::Error::Auth(kube::client::AuthError::AuthExec(
+                secret.to_string(),
+            ))),
+        };
+        assert_eq!(
+            unreachable_cause(&error),
+            "authentication failed",
+            "chaîne sous une erreur de transport : libellé fixe"
+        );
+
+        // Chaîne dont la source la plus profonde contient une URL : libellé FIXE.
+        let error = WrappedError {
+            inner: Box::new(TextError("https://user:pass@host:6443/probe".to_string())),
+        };
+        assert_eq!(
+            unreachable_cause(&error),
+            "details withheld",
+            "texte à URL : libellé fixe"
+        );
+    }
+
+    /// Chaîne sans source : libellé FIXE `transport error`.
+    #[test]
+    fn cause_chaine_sans_source_transport_error() {
+        let error = TextError("boom".to_string());
+        assert_eq!(unreachable_cause(&error), "transport error");
+    }
+
+    /// La source la PLUS PROFONDE rend : les maillons intermédiaires sont ignorés, le
+    /// Display de l'erreur de transport elle-même ne l'est JAMAIS.
+    #[test]
+    fn cause_source_la_plus_profonde_reprise() {
+        let error = WrappedError {
+            inner: Box::new(TextError("Connection refused (os error 111)".to_string())),
+        };
+        assert_eq!(unreachable_cause(&error), "Connection refused (os error 111)");
+        // Deux maillons sous l'enveloppe : c'est le PLUS PROFOND qui rend.
+        let error = WrappedError {
+            inner: Box::new(WrappedError {
+                inner: Box::new(TextError("invalid peer certificate: UnknownIssuer".to_string())),
+            }),
+        };
+        assert_eq!(
+            unreachable_cause(&error),
+            "invalid peer certificate: UnknownIssuer"
+        );
+    }
+
+    /// Borné à 512 CARACTÈRES sur une frontière de caractère : jamais au milieu d'un
+    /// caractère multi-octets.
+    #[test]
+    fn cause_bornee_512_caracteres_sur_frontiere() {
+        let long: String = "é😀".repeat(300);
+        assert_eq!(long.chars().count(), 600);
+        let error = WrappedError {
+            inner: Box::new(TextError(long)),
+        };
+        let cause = unreachable_cause(&error);
+        assert_eq!(cause.chars().count(), 512, "bornée à 512 caractères");
+        let expected: String = "é😀".repeat(256);
+        assert_eq!(
+            cause, expected,
+            "préfixe de 512 caractères, coupe sur frontière de caractère"
+        );
     }
 
     // ══════════════════════════════════════════════════════════════════════
