@@ -16,9 +16,10 @@
 //! `./src/query_client.rs`.
 //!
 //! Porte : `feature = "query_client"` — la porte réelle des pairs (tout `./src/query_client.rs` est
-//! gate par cette feature interne, activee par `prometheus` ou `loki`, qui impliquent `http`, `rt`
-//! et `rhai`). Sous les portes `rt` et `rhai,rt` ce fichier se compile a vide, comme ses pairs
-//! de ./tests sous `#![cfg(...)]`.
+//! gate par cette feature interne, activee par `prometheus` ou `loki`, qui impliquent `http` et `rt`
+//! mais PAS `rhai` — issue #78 ; la face script de ces features demande `rhai` en plus). Sous les
+//! portes `rt` et `rhai,rt` ce fichier se compile a vide, comme ses pairs de ./tests sous
+//! `#![cfg(...)]`.
 //!
 //! Tolérance lâche (2 s pour un délai serveur de 1 s) : ce verrou porte sur un ordre de grandeur
 //! (le délai global borne l'échéance, pas le timeout-client de 5 min), pas sur une latence fine —

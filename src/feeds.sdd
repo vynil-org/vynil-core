@@ -19,7 +19,7 @@ Owns:
 
 References:
   ./http.sdd — @crate::http::RestClient : fetch, certificats, proxys et en-têtes déjà gérés ;
-    le module n'ouvre aucune autre connexion. La feature `feeds` implique `http`, `rt` et `rhai`.
+    le module n'ouvre aucune autre connexion. La feature `feeds` implique `http` et `rt`, pas `rhai`.
   ./rt.sdd — @crate::rt::block_on : pont async → sync du fetch (aucune panique tokio depuis un
     script).
   ./lib.sdd — déclarant des deux modules (gate `feeds`) et des variantes d'erreur
@@ -29,8 +29,12 @@ References:
   ./docs/rhai_helpers.md et ./docs/mocking.md — pages tenues par ../docs.sdd (tâche jumelle).
 
 Must:
-  N'exister que sous la feature `feeds` (`feeds = ["dep:feed-rs", "http", "rt", "rhai"]`, hors
-    `default`), avec @cfg_attr docsrs, les deux modules publics comme les autres `*_mock`.
+  Séparer noyau et face script (issue #78) : sous `feeds` seule, le noyau Rust compile, se teste et
+    `cargo tree -i rhai` ne trouve pas `rhai` ; n'existent que sous `feeds` + `rhai` : `feeds_rhai_register`, `feeds_module`, `to_rhai_map`/`from_map` et tout ./feeds_mock.rs. Avec `rhai`,
+    chemins, signatures et comportement sont inchangés.
+  N'exister que sous la feature `feeds` (`feeds = ["dep:feed-rs", "http", "rt"]`, hors
+    `default`), avec @cfg_attr docsrs, les deux modules publics comme les autres `*_mock`
+    (`feeds_mock` sous `feeds` + `rhai` seulement).
   Normaliser toute entrée, Atom comme RSS 2.0 (et les autres formats de @feed_rs), en
     @crate::feeds::FeedEntry `{ guid, url, title, published, updated, content, source }` : mêmes
     champs, mêmes types, pour les deux syntaxes. `source` est l'URL du flux d'où vient l'entrée.
@@ -102,7 +106,7 @@ Exposes:
   @crate::feeds::FeedEntry — `#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]`, les sept
     champs ci-dessus, publics.
   @crate::feeds::FeedCursor — struct versionnée (`v`, `etag`, `last_modified`, `seen`, `since`),
-    convertible depuis et vers @rhai::Map.
+    convertible depuis et vers @rhai::Map (sous `rhai`).
   @crate::feeds::feed_read, @crate::feeds::feed_poll — noyau Rust, mêmes sémantiques que les
     fonctions de script.
   @crate::feeds::FeedClient — `Clone`, `Debug` sans en-tête (`<redacted>`) ; `new()` /
@@ -111,7 +115,7 @@ Exposes:
     `feed_read` / `feed_poll`, sans `rt::block_on`. Annulation : par abandon (drop) du futur — le jeton de
     @crate::cancel::scope ne s'y applique PAS (il est lié au fil et sert aux ponts synchrones), seules
     les faces synchrones l'honorent par `rt::block_on`. Pas de double Rust (hors lot).
-  @crate::feeds::feeds_rhai_register(engine) — enregistreur global (`feed_read`, `feed_poll`) ;
+  @crate::feeds::feeds_rhai_register(engine) (`feeds` + `rhai`, comme tout ce qui suit) — enregistreur global (`feed_read`, `feed_poll`) ;
     @crate::feeds::feeds_module() — `#[must_use] pub fn() -> @rhai::Module`, jumeau (règle des
     jumeaux de ../vyvil-core.sdd), noms courts qualifiés `feeds::read` et `feeds::poll`.
   @crate::feeds_mock::feeds_mock_module(fixtures) et @crate::feeds_mock::feeds_mock_rhai_register(
@@ -184,6 +188,10 @@ Tasks:
     d'avant (deux `block_on`), le test hors runtime ÉCHOUE sur le panic d'origine « A Tokio 1.x context was
     found, but it is being shutdown » ; le test `current_thread` verrouille l'erreur explicite, pas l'absence
     d'un second `block_on`.
+  [x] Remplacer le harnais local de capture `tracing` de ./feeds.rs par @crate::test_capture (issue #80) : mêmes
+    assertions, plus aucun appel direct à `with_default`. Voir ./test_capture.sdd.
+  [x] Découpler de `rhai` (issue #78) selon le premier `Must` : tests d'abord, les tests de script gatés
+    sur `rhai`, le noyau testé sans lui. Jumelles : ../vyvil-core.sdd, ./lib.sdd, ../tooling.sdd.
 
 Scenario: Atom et RSS 2.0 donnent les mêmes FeedEntry
   Given un flux Atom et un flux RSS 2.0 décrivant les mêmes deux entrées
@@ -282,3 +290,8 @@ Scenario: une date à fuseau non UTC et à fraction de seconde est rendue en mil
 Done when:
   Chaque Scenario est un test vert, la batterie complète de ../tooling.sdd passe (portes `feeds` et
     `--all-features` comprises) et les tâches jumelles sont cochées dans le même commit.
+
+Scenario: noyau sans rhai (feeds)
+  Given la crate compilée avec la seule feature `feeds`, sans `default`
+  Then le noyau Rust compile, ses tests passent, et `rhai` est absent du graphe
+  And avec `feeds` + `rhai` la face script existe sous les mêmes chemins

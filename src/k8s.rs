@@ -7,7 +7,7 @@
 //! The discovery cache is wired via `OnceLock` function pointers injected by the consumer (see
 //! `context_is_wired` / `set_get_client` …) — the crate itself does not assume a kubeconfig.
 
-use std::sync::{LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use crate::{
     Error, Result, RhaiRes,
@@ -24,7 +24,7 @@ use kube::{
         Api, DeleteParams, DynamicObject, ListParams, ObjectList, PartialObjectMeta, Patch, PatchParams,
         PostParams,
     },
-    discovery::{ApiCapabilities, ApiResource, Discovery, Scope},
+    discovery::{ApiCapabilities, ApiGroup, ApiResource, Discovery, Scope},
     runtime::wait::{Condition, await_condition, conditions},
 };
 use rhai::{Dynamic, Engine, Module, serde::to_dynamic};
@@ -69,16 +69,6 @@ pub fn context_is_wired() -> bool {
         && GET_OWNER_NS.get().is_some()
 }
 
-fn call_get_labels() -> Option<serde_json::Value> {
-    GET_LABELS.get().and_then(|f| f())
-}
-fn call_get_owner() -> Option<serde_json::Value> {
-    GET_OWNER.get().and_then(|f| f())
-}
-fn call_get_owner_ns() -> Option<String> {
-    GET_OWNER_NS.get().and_then(|f| f())
-}
-
 /// Builds the shared kube client from the injected [`GET_CLIENT`] factory.
 ///
 /// # Panics
@@ -88,6 +78,207 @@ fn call_get_owner_ns() -> Option<String> {
 fn build_client() -> Client {
     let f = GET_CLIENT.get().expect("k8s context not initialized");
     crate::rt::block_on(async move { f() }).expect("k8s client factory requires a multi-thread tokio runtime")
+}
+
+// ── Contexte interne (k8s.sdd issue #79) ──────────────────────────────────────
+//
+// SEUL lecteur des statiques du module (`CLIENT`, `RAW_CLIENT`, `CACHE`) et des
+// providers (`GET_LABELS`, `GET_OWNER`, `GET_OWNER_NS`) : tout le code du module
+// passe par un contexte, plus aucun code de production ne lit lui-même ces
+// statiques. Deux variantes : `Global` — les statiques et providers d'aujourd'hui,
+// résolus aussi tardivement qu'aujourd'hui (mêmes paniques, mêmes instants :
+// `CLIENT`/`RAW_CLIENT` par leur `LazyLock` respectif, `CACHE` au premier accès) —
+// et `Instance` (issue #79) : le `kube::Client` fourni par l'hôte, son cache de
+// discovery propre (peuplé au premier besoin, partagé par ses clones) et ses
+// labels/owner — AUCUN repli sur les statiques ou providers globaux. `K8sGeneric`
+// porte son contexte en champ privé ; les constructeurs de workloads et les
+// résolveurs passent par des fonctions internes prenant `&Context`.
+
+/// État interne du contexte d'instance (k8s.sdd issue #79) : le client fourni par
+/// l'hôte, son cache de discovery propre (`None` tant que peuplé — un échec de
+/// découverte n'y est JAMAIS mémorisé, l'appel suivant réessaie) et ses
+/// labels/owner (AUCUN par défaut). Porté par `Arc` : les clones d'un même
+/// contexte partagent le cache.
+struct InstanceCtx {
+    client: Client,
+    cache: RwLock<Option<Discovery>>,
+    labels: Option<serde_json::Value>,
+    owner: Option<serde_json::Value>,
+    owner_ns: Option<String>,
+}
+
+/// Le contexte d'exécution du module : seul lecteur de ses statiques et de ses
+/// providers (k8s.sdd issue #79).
+#[derive(Clone)]
+enum Context {
+    /// Le contexte global : les statiques et providers d'aujourd'hui.
+    Global,
+    /// Le contexte à instance : le client fourni par l'hôte, son cache propre et
+    /// ses labels/owner (k8s.sdd issue #79) — partagé par ses clones.
+    Instance(Arc<InstanceCtx>),
+}
+
+impl std::fmt::Debug for Context {
+    /// Écrit à la main : rien du client (`kube::Client` et `Discovery` n'implémentent
+    /// pas `Debug`, et le contrat k8s.sdd Exposes de [`K8sContext`] exige qu'aucun
+    /// n'y figure).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Context::Global => f.write_str("Context::Global"),
+            Context::Instance(_) => f.write_str("Context::Instance"),
+        }
+    }
+}
+
+/// Handle de lecture uniforme des deux formes de cache (issue #79) : le statique
+/// global (typé `Discovery`, derrière son `LazyLock` — le premier accès panique
+/// comme avant) ou le cache propre d'une instance (typé `Option<Discovery>`,
+/// peuplé au premier besoin par [`Context::cache`]).
+enum Cache<'a> {
+    Global(&'a RwLock<Discovery>),
+    Instance(&'a RwLock<Option<Discovery>>),
+}
+
+impl Context {
+    /// Le client kube des opérations d'API (le statique [`CLIENT`] pour
+    /// [`Context::Global`], le client fourni pour [`Context::Instance`]).
+    fn client(&self) -> Client {
+        match self {
+            Context::Global => CLIENT.clone(),
+            Context::Instance(inst) => inst.client.clone(),
+        }
+    }
+
+    /// Le client kube dédié aux appels bruts (le statique [`RAW_CLIENT`] pour
+    /// [`Context::Global`]) — un client DISTINCT de [`Self::client`] (k8s.sdd : deux
+    /// clients possibles, jamais mutualisés). Le contexte d'instance n'a QU'UN client :
+    /// [`Self::raw_client`] rend le client fourni (k8s.sdd `Must`, issue #79).
+    fn raw_client(&self) -> Client {
+        match self {
+            Context::Global => RAW_CLIENT.clone(),
+            Context::Instance(inst) => inst.client.clone(),
+        }
+    }
+
+    /// Le cache de discovery, garanti peuplé pour la variante d'instance.
+    ///
+    /// `Global` : le statique [`CACHE`] — le premier accès panique comme avant
+    /// (`LazyLock`, panic d'infrastructure contractée). `Instance` : peuplé au
+    /// premier besoin (mêmes exclusions d'`APIServices` agrégés) ; un échec de
+    /// découverte est rendu en ERREUR, jamais une panique, et RIEN n'est mémorisé :
+    /// l'appel suivant réessaie (k8s.sdd `Must`, issue #79).
+    async fn cache(&self) -> Result<Cache<'_>> {
+        match self {
+            Context::Global => Ok(Cache::Global(&CACHE)),
+            Context::Instance(inst) => {
+                if inst.cache.read().await.is_none() {
+                    let mut guard = inst.cache.write().await;
+                    if guard.is_none() {
+                        *guard = Some(async_populate_cache(self).await?);
+                    }
+                }
+                Ok(Cache::Instance(&inst.cache))
+            }
+        }
+    }
+
+    /// Les labels communs injectés à chaque écriture (provider `GET_LABELS` pour
+    /// [`Context::Global`], ceux posés par `with_labels` pour [`Context::Instance`] —
+    /// AUCUN par défaut, k8s.sdd issue #79).
+    fn labels(&self) -> Option<serde_json::Value> {
+        match self {
+            Context::Global => GET_LABELS.get().and_then(|f| f()),
+            Context::Instance(inst) => inst.labels.clone(),
+        }
+    }
+
+    /// La owner-reference injectée à chaque écriture (provider `GET_OWNER` pour
+    /// [`Context::Global`], celui posé par `with_owner` pour [`Context::Instance`] —
+    /// un owner global n'est JAMAIS hérité, k8s.sdd issue #79).
+    fn owner(&self) -> Option<serde_json::Value> {
+        match self {
+            Context::Global => GET_OWNER.get().and_then(|f| f()),
+            Context::Instance(inst) => inst.owner.clone(),
+        }
+    }
+
+    /// Le namespace du owner (provider `GET_OWNER_NS` pour [`Context::Global`], celui
+    /// de `with_owner` pour [`Context::Instance`]).
+    fn owner_ns(&self) -> Option<String> {
+        match self {
+            Context::Global => GET_OWNER_NS.get().and_then(|f| f()),
+            Context::Instance(inst) => inst.owner_ns.clone(),
+        }
+    }
+
+    /// Rafraîchit le cache de discovery depuis le cluster, gardant le précédent en cas
+    /// de timeout ou d'échec (corps de [`update_cache`], routé par le contexte). Le
+    /// contexte d'instance rafraîchit SON cache (k8s.sdd issue #79) ; une voie douce
+    /// identique (warn, ancien gardé, RIEN mémorisé sur échec) : un refresh réussi
+    /// REMPLIT le cache d'instance — même vide au premier passage, il devient `Some` — ;
+    /// sur échec, rien n'est mémorisé et le prochain `resource` réessaie.
+    fn refresh_cache(&self) {
+        match self {
+            Context::Global => {
+                // La voie secours `rt::block_on` rend une erreur typée que `update_cache` n'a pas de
+                // canal pour rendre (rend unité, k8s.sdd) : l'échec du pont est tracé par un warn de la
+                // famille `E_DISCOVERY_WARN` nommant son exception, l'ancien cache est gardé (décision
+                // du développeur principal 2026-10-10 — le silence du `.ok()` ne contractait rien).
+                if let Err(e) = crate::rt::block_on(async move {
+                    match tokio::time::timeout(std::time::Duration::from_mins(1), async_populate_cache(self))
+                        .await
+                    {
+                        Ok(Ok(discovery)) => {
+                            *CACHE.write().await = discovery;
+                        }
+                        Ok(Err(e)) => {
+                            tracing::warn!(
+                                "E_DISCOVERY_WARN: update_k8s_crd_cache failed ({e}), keeping old cache"
+                            );
+                        }
+                        Err(_) => {
+                            tracing::warn!(
+                                "E_DISCOVERY_TIMEOUT: update_k8s_crd_cache exceeded 60s, keeping old cache"
+                            );
+                        }
+                    }
+                }) {
+                    tracing::warn!(
+                        "E_DISCOVERY_WARN: update_k8s_crd_cache bridge failed ({e}), keeping old cache"
+                    );
+                }
+            }
+            Context::Instance(inst) => {
+                // Même voie douce que [`Context::Global`] : timeout 60 s autour de la
+                // nouvelle discovery, ancien gardé (RIEN mémorisé sur échec) et UN warn.
+                let inst = Arc::clone(inst);
+                if let Err(e) = crate::rt::block_on(async move {
+                    let ctx = Context::Instance(Arc::clone(&inst));
+                    match tokio::time::timeout(std::time::Duration::from_mins(1), async_populate_cache(&ctx))
+                        .await
+                    {
+                        Ok(Ok(discovery)) => {
+                            *inst.cache.write().await = Some(discovery);
+                        }
+                        Ok(Err(e)) => {
+                            tracing::warn!(
+                                "E_DISCOVERY_WARN: update_k8s_crd_cache failed ({e}), keeping old cache"
+                            );
+                        }
+                        Err(_) => {
+                            tracing::warn!(
+                                "E_DISCOVERY_TIMEOUT: update_k8s_crd_cache exceeded 60s, keeping old cache"
+                            );
+                        }
+                    }
+                }) {
+                    tracing::warn!(
+                        "E_DISCOVERY_WARN: update_k8s_crd_cache bridge failed ({e}), keeping old cache"
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Wait timeout as a [`std::time::Duration`]; a negative timeout clamps to zero (immediate timeout).
@@ -266,7 +457,7 @@ fn aggregated_apiservice_group(spec: &serde_json::Value) -> Option<String> {
         .map(std::string::ToString::to_string)
 }
 
-async fn excluded_apiservice_groups() -> Vec<String> {
+async fn excluded_apiservice_groups(ctx: &Context) -> Vec<String> {
     let ar = ApiResource {
         group: "apiregistration.k8s.io".to_string(),
         version: "v1".to_string(),
@@ -274,7 +465,7 @@ async fn excluded_apiservice_groups() -> Vec<String> {
         kind: "APIService".to_string(),
         plural: "apiservices".to_string(),
     };
-    let api: Api<DynamicObject> = Api::all_with(CLIENT.clone(), &ar);
+    let api: Api<DynamicObject> = Api::all_with(ctx.client(), &ar);
     match api.list(&ListParams::default()).await {
         Ok(list) => list
             .items
@@ -288,10 +479,10 @@ async fn excluded_apiservice_groups() -> Vec<String> {
     }
 }
 
-async fn async_populate_cache() -> Result<Discovery> {
-    let excluded = excluded_apiservice_groups().await;
+async fn async_populate_cache(ctx: &Context) -> Result<Discovery> {
+    let excluded = excluded_apiservice_groups(ctx).await;
     let excluded_refs: Vec<&str> = excluded.iter().map(std::string::String::as_str).collect();
-    Discovery::new(CLIENT.clone())
+    Discovery::new(ctx.client())
         .exclude(&excluded_refs)
         .run()
         .await
@@ -299,8 +490,8 @@ async fn async_populate_cache() -> Result<Discovery> {
 }
 
 #[allow(clippy::expect_used)] // panic by design: no error channel in the CACHE static initializer (vyvil-core.sdd)
-fn populate_cache() -> Discovery {
-    crate::rt::block_on(async_populate_cache())
+fn populate_cache(ctx: &Context) -> Discovery {
+    crate::rt::block_on(async_populate_cache(ctx))
         .and_then(|r| r)
         .expect("create discovery (excluding api-services)")
 }
@@ -308,31 +499,14 @@ fn populate_cache() -> Discovery {
 /// Discovery cache, populated from the cluster on first access.
 ///
 /// Panics on first access if discovery fails; use [`update_cache`] for a graceful refresh.
-pub static CACHE: LazyLock<RwLock<Discovery>> = LazyLock::new(|| RwLock::new(populate_cache()));
+pub static CACHE: LazyLock<RwLock<Discovery>> =
+    LazyLock::new(|| RwLock::new(populate_cache(&Context::Global)));
 
 /// Refreshes the discovery cache from the cluster, keeping the previous one on timeout or failure.
 ///
 /// Exposed to Rhai as `update_k8s_crd_cache`.
 pub fn update_cache() {
-    // La voie secours `rt::block_on` rend une erreur typée que `update_cache` n'a pas de
-    // canal pour rendre (rend unité, k8s.sdd) : l'échec du pont est tracé par un warn de la
-    // famille `E_DISCOVERY_WARN` nommant son exception, l'ancien cache est gardé (décision
-    // du développeur principal 2026-10-10 — le silence du `.ok()` ne contractait rien).
-    if let Err(e) = crate::rt::block_on(async move {
-        match tokio::time::timeout(std::time::Duration::from_mins(1), async_populate_cache()).await {
-            Ok(Ok(discovery)) => {
-                *CACHE.write().await = discovery;
-            }
-            Ok(Err(e)) => {
-                tracing::warn!("E_DISCOVERY_WARN: update_k8s_crd_cache failed ({e}), keeping old cache");
-            }
-            Err(_) => {
-                tracing::warn!("E_DISCOVERY_TIMEOUT: update_k8s_crd_cache exceeded 60s, keeping old cache");
-            }
-        }
-    }) {
-        tracing::warn!("E_DISCOVERY_WARN: update_k8s_crd_cache bridge failed ({e}), keeping old cache");
-    }
+    Context::Global.refresh_cache();
 }
 
 /// A single live Kubernetes object: its API handle plus the metadata fetched at creation.
@@ -615,6 +789,170 @@ pub struct K8sGeneric {
     pub scope: Scope,
     /// Resolved kind (empty when unresolved).
     pub kind: String,
+    /// Execution context (k8s.sdd issue #79): the cache and client this handle was
+    /// resolved through, and the labels/owner providers its writes read. Private —
+    /// the handle is built by [`K8sGeneric::new`] and friends, not by literal.
+    ctx: Context,
+}
+
+/// Picks a resource from the discovery groups: the predicate decides the matches,
+/// the multi-group ambiguity is decided by the lexicographically smallest group name
+/// (`min_by_key` — the core group wins by construction, k8s.sdd `Must`). Shared by
+/// [`resolve`] and [`resolve_api_version`].
+fn pick_resource(
+    disco: &Discovery,
+    matches: impl Fn(&ApiGroup, &ApiResource) -> bool,
+) -> Option<(ApiResource, ApiCapabilities)> {
+    disco
+        .groups()
+        .flat_map(|group| {
+            group
+                .resources_by_stability()
+                .into_iter()
+                .map(move |res: (ApiResource, ApiCapabilities)| (group, res))
+        })
+        .filter(|(group, (res, _))| matches(group, res))
+        .min_by_key(|(group, _res)| group.name())
+        .map(|(_, res)| res)
+}
+
+/// Resolves a resource by kind or plural from the discovery cache — internal, takes the
+/// context to read from (k8s.sdd issue #79). Body of [`K8sGeneric::new`].
+fn resolve(ctx: &Context, name: &str, ns: Option<String>) -> Result<K8sGeneric> {
+    // Un ns vide est traité comme absent (k8s.sdd `Must`, décision actée) : pas d'URL
+    // invalide, repli all-namespaces ; le `ns` stocké sur le handle suit la même règle.
+    let ns = normalize_ns(ns);
+    crate::rt::block_on(async move {
+        // Le cache d'instance se peuple au premier besoin ; un échec de découverte est
+        // une erreur rendue, jamais une panique (k8s.sdd issue #79).
+        let cache = ctx.cache().await?;
+        let picked = match &cache {
+            Cache::Global(lock) => {
+                let guard = lock.read().await;
+                pick_resource(&guard, |_group, res| {
+                    name.eq_ignore_ascii_case(&res.kind) || name.eq_ignore_ascii_case(&res.plural)
+                })
+            }
+            Cache::Instance(lock) => {
+                let guard = lock.read().await;
+                // `cache()` garantit le peuplement sur sa voie Ok.
+                guard.as_ref().and_then(|disco| {
+                    pick_resource(disco, |_group, res| {
+                        name.eq_ignore_ascii_case(&res.kind) || name.eq_ignore_ascii_case(&res.plural)
+                    })
+                })
+            }
+        };
+        if let Some((res, cap)) = picked {
+            tracing::debug!("K8sGeneric::new Using {}/{}/{}", res.group, res.version, res.kind);
+            // Scope retenu (k8s.sdd `Must`) : Cluster OU ns absent OU ns vide →
+            // all_with ; sinon namespaced_with. `default_namespaced_with` était
+            // inatteignable (exigeait ns.is_none() faux et ns == None) — supprimé.
+            let api = match ns.as_ref().filter(|_| cap.scope != Scope::Cluster) {
+                Some(namespace) => Api::namespaced_with(ctx.client(), namespace, &res),
+                None => Api::all_with(ctx.client(), &res),
+            };
+            Ok(K8sGeneric {
+                api: Some(api),
+                ns,
+                scope: cap.scope,
+                kind: res.kind,
+                ctx: ctx.clone(),
+            })
+        } else {
+            Ok(K8sGeneric {
+                api: None,
+                ns: None,
+                scope: Scope::Cluster,
+                kind: String::new(),
+                ctx: ctx.clone(),
+            })
+        }
+    })
+    .and_then(|r| r)
+}
+
+/// Resolves a resource by api group, version and kind/plural from the discovery cache —
+/// internal, takes the context to read from (k8s.sdd issue #79). Body of
+/// [`K8sGeneric::new_api_version`].
+fn resolve_api_version(
+    ctx: &Context,
+    api_group: &str,
+    version: &str,
+    name: &str,
+    ns: Option<String>,
+) -> Result<K8sGeneric> {
+    // Un ns vide est traité comme absent (k8s.sdd `Must`, décision actée), même règle que
+    // dans `resolve`.
+    let ns = normalize_ns(ns);
+    crate::rt::block_on(async move {
+        // Même peuplement paresseux du cache d'instance que dans `resolve`.
+        let cache = ctx.cache().await?;
+        let picked = match &cache {
+            Cache::Global(lock) => {
+                let guard = lock.read().await;
+                pick_resource(&guard, |group, res| {
+                    group.name() == api_group
+                        && res.version == version
+                        && (name.eq_ignore_ascii_case(&res.kind) || name.eq_ignore_ascii_case(&res.plural))
+                })
+            }
+            Cache::Instance(lock) => {
+                let guard = lock.read().await;
+                guard.as_ref().and_then(|disco| {
+                    pick_resource(disco, |group, res| {
+                        group.name() == api_group
+                            && res.version == version
+                            && (name.eq_ignore_ascii_case(&res.kind)
+                                || name.eq_ignore_ascii_case(&res.plural))
+                    })
+                })
+            }
+        };
+        if let Some((res, cap)) = picked {
+            tracing::debug!(
+                "K8sGeneric::new_api_version Using {}/{}/{}",
+                res.group,
+                res.version,
+                res.kind
+            );
+            // Même scope retenu que `resolve` (k8s.sdd `Must`) ; branche
+            // `default_namespaced_with` inatteignable supprimée.
+            let api = match ns.as_ref().filter(|_| cap.scope != Scope::Cluster) {
+                Some(namespace) => Api::namespaced_with(ctx.client(), namespace, &res),
+                None => Api::all_with(ctx.client(), &res),
+            };
+            Ok(K8sGeneric {
+                api: Some(api),
+                ns,
+                scope: cap.scope,
+                kind: res.kind,
+                ctx: ctx.clone(),
+            })
+        } else {
+            Ok(K8sGeneric {
+                api: None,
+                ns: None,
+                scope: Scope::Cluster,
+                kind: String::new(),
+                ctx: ctx.clone(),
+            })
+        }
+    })
+    .and_then(|r| r)
+}
+
+/// Splits `api_version` on `/` and delegates to [`resolve_api_version`] (with group) or
+/// [`resolve`] (without: the provided version is ignored — documented behavior, k8s.sdd
+/// `Must`). Body of [`K8sGeneric::new_group_ns`], shared with the instance module's
+/// `resource` closure (k8s.sdd issue #79).
+fn resolve_group_ns(ctx: &Context, api_version: &str, name: &str, ns: &str) -> Result<K8sGeneric> {
+    let arr = api_version.split('/').collect::<Vec<&str>>();
+    if arr.len() > 1 {
+        resolve_api_version(ctx, arr[0], arr[1], name, Some(ns.to_string()))
+    } else {
+        resolve(ctx, name, Some(ns.to_string()))
+    }
 }
 
 impl K8sGeneric {
@@ -631,49 +969,7 @@ impl K8sGeneric {
     /// principal 2026-10-10). Returns [`Error::Stdio`] if the no-runtime fallback cannot
     /// build its temporary runtime.
     pub fn new(name: &str, ns: Option<String>) -> Result<Self> {
-        // Un ns vide est traité comme absent (k8s.sdd `Must`, décision actée) : pas d'URL
-        // invalide, repli all-namespaces ; le `ns` stocké sur le handle suit la même règle.
-        let ns = normalize_ns(ns);
-        crate::rt::block_on(async move {
-            if let Some((res, cap)) = CACHE
-                .read()
-                .await
-                .groups()
-                .flat_map(|group| {
-                    group
-                        .resources_by_stability()
-                        .into_iter()
-                        .map(move |res: (ApiResource, ApiCapabilities)| (group, res))
-                })
-                .filter(|(_, (res, _))| {
-                    name.eq_ignore_ascii_case(&res.kind) || name.eq_ignore_ascii_case(&res.plural)
-                })
-                .min_by_key(|(group, _res)| group.name())
-                .map(|(_, res)| res)
-            {
-                tracing::debug!("K8sGeneric::new Using {}/{}/{}", res.group, res.version, res.kind);
-                // Scope retenu (k8s.sdd `Must`) : Cluster OU ns absent OU ns vide →
-                // all_with ; sinon namespaced_with. `default_namespaced_with` était
-                // inatteignable (exigeait ns.is_none() faux et ns == None) — supprimé.
-                let api = match ns.as_ref().filter(|_| cap.scope != Scope::Cluster) {
-                    Some(namespace) => Api::namespaced_with(CLIENT.clone(), namespace, &res),
-                    None => Api::all_with(CLIENT.clone(), &res),
-                };
-                K8sGeneric {
-                    api: Some(api),
-                    ns,
-                    scope: cap.scope,
-                    kind: res.kind,
-                }
-            } else {
-                K8sGeneric {
-                    api: None,
-                    ns: None,
-                    scope: Scope::Cluster,
-                    kind: String::new(),
-                }
-            }
-        })
+        resolve(&Context::Global, name, ns)
     }
 
     /// Resolves a resource by api group, version and kind/plural from the discovery cache.
@@ -686,55 +982,7 @@ impl K8sGeneric {
     /// `current_thread` tokio runtime, [`Error::Stdio`] if the no-runtime fallback cannot
     /// build its temporary runtime (k8s.sdd `Raises`).
     pub fn new_api_version(api_group: &str, version: &str, name: &str, ns: Option<String>) -> Result<Self> {
-        // Un ns vide est traité comme absent (k8s.sdd `Must`, décision actée), même règle que
-        // dans `Self::new`.
-        let ns = normalize_ns(ns);
-        crate::rt::block_on(async move {
-            if let Some((res, cap)) = CACHE
-                .read()
-                .await
-                .groups()
-                .flat_map(|group| {
-                    group
-                        .resources_by_stability()
-                        .into_iter()
-                        .map(move |res: (ApiResource, ApiCapabilities)| (group, res))
-                })
-                .filter(|(group, (res, _))| {
-                    group.name() == api_group
-                        && res.version == version
-                        && (name.eq_ignore_ascii_case(&res.kind) || name.eq_ignore_ascii_case(&res.plural))
-                })
-                .min_by_key(|(group, _res)| group.name())
-                .map(|(_, res)| res)
-            {
-                tracing::debug!(
-                    "K8sGeneric::new_api_version Using {}/{}/{}",
-                    res.group,
-                    res.version,
-                    res.kind
-                );
-                // Même scope retenu que `Self::new` (k8s.sdd `Must`) ; branche
-                // `default_namespaced_with` inatteignable supprimée.
-                let api = match ns.as_ref().filter(|_| cap.scope != Scope::Cluster) {
-                    Some(namespace) => Api::namespaced_with(CLIENT.clone(), namespace, &res),
-                    None => Api::all_with(CLIENT.clone(), &res),
-                };
-                K8sGeneric {
-                    api: Some(api),
-                    ns,
-                    scope: cap.scope,
-                    kind: res.kind,
-                }
-            } else {
-                K8sGeneric {
-                    api: None,
-                    ns: None,
-                    scope: Scope::Cluster,
-                    kind: String::new(),
-                }
-            }
-        })
+        resolve_api_version(&Context::Global, api_group, version, name, ns)
     }
 
     /// Rhai constructor `k8s_resource(name, ns)`: namespaced [`Self::new`].
@@ -768,12 +1016,7 @@ impl K8sGeneric {
     /// (converted by [`crate::rhai_err`], k8s.sdd `Raises`).
     #[allow(clippy::needless_pass_by_value)] // signature imposée par l'API Rhai (vyvil-core.sdd)
     pub fn new_group_ns(api_version: String, name: String, ns: String) -> RhaiRes<K8sGeneric> {
-        let arr = api_version.split('/').collect::<Vec<&str>>();
-        if arr.len() > 1 {
-            K8sGeneric::new_api_version(arr[0], arr[1], name.as_str(), Some(ns)).map_err(rhai_err)
-        } else {
-            K8sGeneric::new(name.as_str(), Some(ns)).map_err(rhai_err)
-        }
+        resolve_group_ns(&Context::Global, &api_version, name.as_str(), ns.as_str()).map_err(rhai_err)
     }
 
     /// Discovery scope as `"cluster"` or `"namespace"` for Rhai.
@@ -1002,9 +1245,9 @@ impl K8sGeneric {
     ) -> serde_json::Map<String, serde_json::Value> {
         prepare_handle(
             handle,
-            call_get_labels(),
-            call_get_owner(),
-            call_get_owner_ns(),
+            self.ctx.labels(),
+            self.ctx.owner(),
+            self.ctx.owner_ns(),
             self.ns.clone(),
             self.scope == Scope::Namespaced,
         )
@@ -1316,7 +1559,7 @@ impl K8sRaw {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            client: RAW_CLIENT.clone(),
+            client: Context::Global.raw_client(),
         }
     }
 
@@ -1419,6 +1662,114 @@ impl K8sRaw {
     }
 }
 
+// ── K8sContext (k8s.sdd issue #79) ────────────────────────────────────────────
+
+/// Contexte d'exécution d'une instance : le `kube::Client` fourni par l'hôte, son
+/// cache de discovery propre (peuplé au premier besoin, partagé par ses clones) et
+/// ses labels/owner — il ne lit JAMAIS les statiques ni les providers globaux du
+/// module. Deux contextes d'un même processus sont indépendants ; les objets rendus
+/// par un contexte (handles, objets, workloads, raw) restent liés à lui.
+#[derive(Clone)]
+pub struct K8sContext {
+    inst: Arc<InstanceCtx>,
+}
+
+impl K8sContext {
+    /// Bâtit un contexte sur le `client` fourni par l'hôte : toutes les requêtes
+    /// (discovery comprise) et le [`K8sRaw`] de cette instance passent par lui, SANS
+    /// repli sur les statiques ou providers globaux. Ni labels, ni owner par défaut.
+    #[must_use]
+    pub fn new(client: Client) -> Self {
+        Self {
+            inst: Arc::new(InstanceCtx {
+                client,
+                cache: RwLock::new(None),
+                labels: None,
+                owner: None,
+                owner_ns: None,
+            }),
+        }
+    }
+
+    /// Pose les labels communs injectés à chaque écriture (mêmes règles que le
+    /// provider global `GET_LABELS` : une map non-object est ignorée en silence).
+    /// AUCUN par défaut ; un owner global n'est jamais hérité (k8s.sdd issue #79).
+    #[must_use]
+    pub fn with_labels(self, labels: serde_json::Value) -> Self {
+        let inst = &self.inst;
+        Self {
+            inst: Arc::new(InstanceCtx {
+                client: inst.client.clone(),
+                cache: RwLock::new(None),
+                labels: Some(labels),
+                owner: inst.owner.clone(),
+                owner_ns: inst.owner_ns.clone(),
+            }),
+        }
+    }
+
+    /// Pose la owner-reference injectée à chaque écriture dans SON namespace (mêmes
+    /// règles que les providers globaux : injectée uniquement si le ns du handle
+    /// égale celui-ci, sinon AUCUNE, en silence).
+    #[must_use]
+    pub fn with_owner(self, owner: serde_json::Value, namespace: impl Into<String>) -> Self {
+        let inst = &self.inst;
+        Self {
+            inst: Arc::new(InstanceCtx {
+                client: inst.client.clone(),
+                cache: RwLock::new(None),
+                labels: inst.labels.clone(),
+                owner: Some(owner),
+                owner_ns: Some(namespace.into()),
+            }),
+        }
+    }
+
+    /// Résout `name` (kind ou pluriel, casse indifférente) par le cache de discovery
+    /// PROPRE à ce contexte, peuplé au premier besoin.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Other`] (« requires a multi-thread tokio runtime ») depuis un runtime
+    /// `current_thread` (pont, ./rt.sdd) ; un échec de découverte est rendu ici en
+    /// [`Error::KubeError`] — jamais une panique, RIEN n'est mémorisé : l'appel
+    /// suivant réessaie (k8s.sdd `Must`, issue #79).
+    pub fn resource(&self, name: &str, ns: Option<String>) -> Result<K8sGeneric> {
+        resolve(&self.context(), name, ns)
+    }
+
+    /// Bâtit un [`K8sRaw`] lié au client de ce contexte : les appels bruts de cette
+    /// instance ne touchent JAMAIS [`RAW_CLIENT`]. Le champ public `client` de
+    /// [`K8sRaw`] suffit à le lier à son contexte (k8s.sdd Exposes, issue #79).
+    #[must_use]
+    pub fn raw(&self) -> K8sRaw {
+        K8sRaw {
+            client: self.inst.client.clone(),
+        }
+    }
+
+    /// Le contexte interne (clone de l'`Arc` partagé).
+    fn context(&self) -> Context {
+        Context::Instance(Arc::clone(&self.inst))
+    }
+
+    /// Le contexte interne, `Arc` déplacé (le [`K8sContext`] est consommé).
+    fn into_context(self) -> Context {
+        Context::Instance(self.inst)
+    }
+}
+
+impl std::fmt::Debug for K8sContext {
+    /// Écrit à la main : RIEN du client (k8s.sdd Exposes, issue #79).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("K8sContext")
+            .field("labels", &self.inst.labels)
+            .field("owner", &self.inst.owner)
+            .field("owner_ns", &self.inst.owner_ns)
+            .finish()
+    }
+}
+
 // ── k8sworkload ──────────────────────────────────────────────────────────────
 
 /// Typed `DaemonSet` handle fetched from a namespace (`K8sDaemonSet` in Rhai).
@@ -1429,6 +1780,25 @@ pub struct K8sDaemonSet {
     /// The `DaemonSet` as fetched.
     pub obj: DaemonSet,
 }
+
+/// Fetches a `DaemonSet` by namespace and name — internal, takes the context to read
+/// from (k8s.sdd issue #79). Body of [`K8sDaemonSet::get_deamonset`].
+fn fetch_daemonset(ctx: &Context, namespace: &str, name: &str) -> RhaiRes<K8sDaemonSet> {
+    // Un seul `Api` construit (k8s.sdd `Must`, nettoyage) : le handle porté réutilise
+    // l'`Api` de la lecture. Le `ns` vide est TRAITÉ COMME ABSENT (k8s.sdd Scenario
+    // « workloads — ns/name obligatoires », l. 674-677, rendu à la tâche de conversion
+    // où verrou @tower-test et implémentation voyagent ensemble, Tasks l. 446-451) :
+    // aucune URL `/namespaces//…`, repli toutes namespaces comme chez le resolveur.
+    let api: Api<DaemonSet> = match normalize_ns(Some(namespace.to_string())) {
+        Some(ns) => Api::namespaced(ctx.client(), &ns),
+        None => Api::all(ctx.client()),
+    };
+    let d = crate::rt::block_on(async { api.get(name).await.map_err(Error::KubeError) })
+        .and_then(|r| r)
+        .map_err(rhai_err)?;
+    Ok(K8sDaemonSet { api, obj: d })
+}
+
 impl K8sDaemonSet {
     /// Condition matching when `number_available` reached `desired_number_scheduled`.
     #[must_use]
@@ -1450,19 +1820,7 @@ impl K8sDaemonSet {
     /// Returns a Rhai error wrapping [`Error::KubeError`] if the API call fails.
     #[allow(clippy::needless_pass_by_value)] // signature imposée par l'API Rhai (vyvil-core.sdd)
     pub fn get_deamonset(namespace: String, name: String) -> RhaiRes<K8sDaemonSet> {
-        // Un seul `Api` construit (k8s.sdd `Must`, nettoyage) : le handle porté réutilise
-        // l'`Api` de la lecture. Le `ns` vide est TRAITÉ COMME ABSENT (k8s.sdd Scenario
-        // « workloads — ns/name obligatoires », l. 674-677, rendu à la tâche de conversion
-        // où verrou @tower-test et implémentation voyagent ensemble, Tasks l. 446-451) :
-        // aucune URL `/namespaces//…`, repli toutes namespaces comme chez le resolveur.
-        let api: Api<DaemonSet> = match normalize_ns(Some(namespace)) {
-            Some(ns) => Api::namespaced(CLIENT.clone(), &ns),
-            None => Api::all(CLIENT.clone()),
-        };
-        let d = crate::rt::block_on(async { api.get(&name).await.map_err(Error::KubeError) })
-            .and_then(|r| r)
-            .map_err(rhai_err)?;
-        Ok(K8sDaemonSet { api, obj: d })
+        fetch_daemonset(&Context::Global, &namespace, &name)
     }
 
     /// Metadata rendered as a Rhai value (JSON string round-trip).
@@ -1526,6 +1884,22 @@ pub struct K8sStatefulSet {
     /// The `StatefulSet` as fetched.
     pub obj: StatefulSet,
 }
+
+/// Fetches a `StatefulSet` by namespace and name — internal, takes the context to read
+/// from (k8s.sdd issue #79). Body of [`K8sStatefulSet::get_sts`].
+fn fetch_statefulset(ctx: &Context, namespace: &str, name: &str) -> RhaiRes<K8sStatefulSet> {
+    // Un seul `Api` construit (k8s.sdd `Must`, nettoyage) ; `ns` vide traité comme
+    // absent (Scenario « workloads », l. 674-677 — voir `fetch_daemonset`).
+    let api: Api<StatefulSet> = match normalize_ns(Some(namespace.to_string())) {
+        Some(ns) => Api::namespaced(ctx.client(), &ns),
+        None => Api::all(ctx.client()),
+    };
+    let d = crate::rt::block_on(async { api.get(name).await.map_err(Error::KubeError) })
+        .and_then(|r| r)
+        .map_err(rhai_err)?;
+    Ok(K8sStatefulSet { api, obj: d })
+}
+
 impl K8sStatefulSet {
     /// Condition matching when `available_replicas` reached `spec.replicas` (defaults 1/0).
     #[must_use]
@@ -1548,16 +1922,7 @@ impl K8sStatefulSet {
     /// Returns a Rhai error wrapping [`Error::KubeError`] if the API call fails.
     #[allow(clippy::needless_pass_by_value)] // signature imposée par l'API Rhai (vyvil-core.sdd)
     pub fn get_sts(namespace: String, name: String) -> RhaiRes<K8sStatefulSet> {
-        // Un seul `Api` construit (k8s.sdd `Must`, nettoyage) ; `ns` vide traité comme
-        // absent (Scenario « workloads », l. 674-677 — voir `get_deamonset`).
-        let api: Api<StatefulSet> = match normalize_ns(Some(namespace)) {
-            Some(ns) => Api::namespaced(CLIENT.clone(), &ns),
-            None => Api::all(CLIENT.clone()),
-        };
-        let d = crate::rt::block_on(async { api.get(&name).await.map_err(Error::KubeError) })
-            .and_then(|r| r)
-            .map_err(rhai_err)?;
-        Ok(K8sStatefulSet { api, obj: d })
+        fetch_statefulset(&Context::Global, &namespace, &name)
     }
 
     /// Metadata rendered as a Rhai value (JSON string round-trip).
@@ -1621,6 +1986,22 @@ pub struct K8sDeploy {
     /// The Deployment as fetched.
     pub obj: Deployment,
 }
+
+/// Fetches a `Deployment` by namespace and name — internal, takes the context to read
+/// from (k8s.sdd issue #79). Body of [`K8sDeploy::get_deployment`].
+fn fetch_deployment(ctx: &Context, namespace: &str, name: &str) -> RhaiRes<K8sDeploy> {
+    // Un seul `Api` construit (k8s.sdd `Must`, nettoyage) ; `ns` vide traité comme
+    // absent (Scenario « workloads », l. 674-677 — voir `fetch_daemonset`).
+    let api: Api<Deployment> = match normalize_ns(Some(namespace.to_string())) {
+        Some(ns) => Api::namespaced(ctx.client(), &ns),
+        None => Api::all(ctx.client()),
+    };
+    let d = crate::rt::block_on(async { api.get(name).await.map_err(Error::KubeError) })
+        .and_then(|r| r)
+        .map_err(rhai_err)?;
+    Ok(K8sDeploy { api, obj: d })
+}
+
 impl K8sDeploy {
     /// Condition matching when the `Available` status condition is `"True"`.
     #[must_use]
@@ -1644,16 +2025,7 @@ impl K8sDeploy {
     /// Returns a Rhai error wrapping [`Error::KubeError`] if the API call fails.
     #[allow(clippy::needless_pass_by_value)] // signature imposée par l'API Rhai (vyvil-core.sdd)
     pub fn get_deployment(namespace: String, name: String) -> RhaiRes<K8sDeploy> {
-        // Un seul `Api` construit (k8s.sdd `Must`, nettoyage) ; `ns` vide traité comme
-        // absent (Scenario « workloads », l. 674-677 — voir `get_deamonset`).
-        let api: Api<Deployment> = match normalize_ns(Some(namespace)) {
-            Some(ns) => Api::namespaced(CLIENT.clone(), &ns),
-            None => Api::all(CLIENT.clone()),
-        };
-        let d = crate::rt::block_on(async { api.get(&name).await.map_err(Error::KubeError) })
-            .and_then(|r| r)
-            .map_err(rhai_err)?;
-        Ok(K8sDeploy { api, obj: d })
+        fetch_deployment(&Context::Global, &namespace, &name)
     }
 
     /// Metadata rendered as a Rhai value (JSON string round-trip).
@@ -1717,6 +2089,22 @@ pub struct K8sJob {
     /// The Job as fetched.
     pub obj: Job,
 }
+
+/// Fetches a `Job` by namespace and name — internal, takes the context to read from
+/// (k8s.sdd issue #79). Body of [`K8sJob::get_job`].
+fn fetch_job(ctx: &Context, namespace: &str, name: &str) -> RhaiRes<K8sJob> {
+    // Un seul `Api` construit (k8s.sdd `Must`, nettoyage) ; `ns` vide traité comme
+    // absent (Scenario « workloads », l. 674-677 — voir `fetch_daemonset`).
+    let api: Api<Job> = match normalize_ns(Some(namespace.to_string())) {
+        Some(ns) => Api::namespaced(ctx.client(), &ns),
+        None => Api::all(ctx.client()),
+    };
+    let j = crate::rt::block_on(async { api.get(name).await.map_err(Error::KubeError) })
+        .and_then(|r| r)
+        .map_err(rhai_err)?;
+    Ok(K8sJob { api, obj: j })
+}
+
 impl K8sJob {
     /// Fetches a `Job` by namespace and name (Rhai `get_job` entry point).
     ///
@@ -1725,16 +2113,7 @@ impl K8sJob {
     /// Returns a Rhai error wrapping [`Error::KubeError`] if the API call fails.
     #[allow(clippy::needless_pass_by_value)] // signature imposée par l'API Rhai (vyvil-core.sdd)
     pub fn get_job(namespace: String, name: String) -> RhaiRes<K8sJob> {
-        // Un seul `Api` construit (k8s.sdd `Must`, nettoyage) ; `ns` vide traité comme
-        // absent (Scenario « workloads », l. 674-677 — voir `get_deamonset`).
-        let api: Api<Job> = match normalize_ns(Some(namespace)) {
-            Some(ns) => Api::namespaced(CLIENT.clone(), &ns),
-            None => Api::all(CLIENT.clone()),
-        };
-        let j = crate::rt::block_on(async { api.get(&name).await.map_err(Error::KubeError) })
-            .and_then(|r| r)
-            .map_err(rhai_err)?;
-        Ok(K8sJob { api, obj: j })
+        fetch_job(&Context::Global, &namespace, &name)
     }
 
     /// Metadata rendered as a Rhai value (JSON string round-trip).
@@ -1828,7 +2207,7 @@ fn dynamic_object_data(obj: &mut DynamicObject) -> Dynamic {
 ///
 /// Module twin: [`k8s_module`] — same list of registrations, same semantics.
 pub fn k8s_rhai_register(engine: &mut Engine) {
-    k8s_fns(&mut Target::Engine(engine));
+    k8s_fns(&mut Target::Engine(engine), &Context::Global);
 }
 
 /// Module twin of [`k8s_rhai_register`] (issue #19): the same types and functions, under the
@@ -1839,26 +2218,42 @@ pub fn k8s_rhai_register(engine: &mut Engine) {
 #[must_use]
 pub fn k8s_module() -> Module {
     let mut module = Module::new();
-    k8s_fns(&mut Target::Module(&mut module));
+    k8s_fns(&mut Target::Module(&mut module), &Context::Global);
+    module
+}
+
+/// Instance twin of [`k8s_module`] (issue #79): the SAME single list of registrations,
+/// the same short names and the same semantics, but the free functions capture
+/// `context` — every request (discovery included) goes through the client it was built
+/// with, with NO fallback on the statics or the global providers. The methods keep
+/// their names and operate on the handles, which carry their own context.
+#[must_use]
+pub fn k8s_module_with(context: K8sContext) -> Module {
+    let mut module = Module::new();
+    let ctx = context.into_context();
+    k8s_fns(&mut Target::Module(&mut module), &ctx);
     module
 }
 
 /// The whole `k8s` group defined once (motif double cible): the `K8sGeneric` group, the `K8sRaw`
-/// group and the typed workloads group, in that order.
-fn k8s_fns(target: &mut Target<'_>) {
-    k8sgeneric_fns(target);
-    k8sraw_fns(target);
-    k8sworkload_fns(target);
+/// group and the typed workloads group, in that order. The free-function entries capture
+/// `ctx` (the two global entry points pass [`Context::Global`], [`k8s_module_with`] the
+/// instance context — issue #79); names, parameters and comments stay identical on all
+/// three faces.
+fn k8s_fns(target: &mut Target<'_>, ctx: &Context) {
+    k8sgeneric_fns(target, ctx);
+    k8sraw_fns(target, ctx);
+    k8sworkload_fns(target, ctx);
 }
 
 /// The `K8sGeneric` group defined once (motif double cible): three type entries, the
 /// getters and the functions, each with its parameter names and its `///` comment
 /// (both under `metadata` only). The group is too big for one list (pedantic
 /// `too_many_lines`); the sub-lists below keep it a single definition per entry.
-fn k8sgeneric_fns(target: &mut Target<'_>) {
+fn k8sgeneric_fns(target: &mut Target<'_>, ctx: &Context) {
     k8sgeneric_dynamicobject_fns(target);
     k8sgeneric_object_fns(target);
-    k8sgeneric_handle_fns(target);
+    k8sgeneric_handle_fns(target, ctx);
     k8sgeneric_reads_fns(target);
     k8sgeneric_writes_fns(target);
 }
@@ -1958,8 +2353,10 @@ fn k8sgeneric_object_fns(target: &mut Target<'_>) {
 }
 
 /// The `K8sGeneric` type entry, its three `k8s_resource` constructors and the cache
-/// refresher.
-fn k8sgeneric_handle_fns(target: &mut Target<'_>) {
+/// refresher. The free entries capture `ctx` (issue #79): the global faces resolve
+/// through [`Context::Global`], the instance faces through the context of
+/// [`k8s_module_with`].
+fn k8sgeneric_handle_fns(target: &mut Target<'_>, ctx: &Context) {
     register_type_at::<K8sGeneric>(target, "K8sGeneric");
     register_free_at(
         target,
@@ -1969,7 +2366,12 @@ fn k8sgeneric_handle_fns(target: &mut Target<'_>) {
             "/// Resolves `name` (kind or plural, any case) as an all-namespaces handle; never fails on an unresolved kind.",
         ],
         &["name: string", "K8sGeneric"],
-        K8sGeneric::new_global,
+        {
+            let ctx = ctx.clone();
+            move |name: String| -> RhaiRes<K8sGeneric> {
+                resolve(&ctx, name.as_str(), None).map_err(rhai_err)
+            }
+        },
     );
     register_free_at(
         target,
@@ -1977,7 +2379,12 @@ fn k8sgeneric_handle_fns(target: &mut Target<'_>) {
         "resource",
         &["/// Resolves `name` within namespace `ns` (empty treated as absent; no `default` ever)."],
         &["name: string", "ns: string", "K8sGeneric"],
-        K8sGeneric::new_ns,
+        {
+            let ctx = ctx.clone();
+            move |name: String, ns: String| -> RhaiRes<K8sGeneric> {
+                resolve(&ctx, name.as_str(), Some(ns)).map_err(rhai_err)
+            }
+        },
     );
     register_free_at(
         target,
@@ -1987,7 +2394,12 @@ fn k8sgeneric_handle_fns(target: &mut Target<'_>) {
             "/// Resolves `name` by `api_version` (group split on '/'; without '/', the version is ignored) in `ns`.",
         ],
         &["api_version: string", "name: string", "ns: string", "K8sGeneric"],
-        K8sGeneric::new_group_ns,
+        {
+            let ctx = ctx.clone();
+            move |api_version: String, name: String, ns: String| -> RhaiRes<K8sGeneric> {
+                resolve_group_ns(&ctx, &api_version, name.as_str(), ns.as_str()).map_err(rhai_err)
+            }
+        },
     );
     register_at(
         target,
@@ -2013,7 +2425,10 @@ fn k8sgeneric_handle_fns(target: &mut Target<'_>) {
             "/// Rediscovers and replaces the cached discovery; the old cache is kept on failure or 60 s timeout.",
         ],
         &[],
-        update_cache,
+        {
+            let ctx = ctx.clone();
+            move || ctx.refresh_cache()
+        },
     );
 }
 
@@ -2110,8 +2525,10 @@ fn k8sgeneric_writes_fns(target: &mut Target<'_>) {
 }
 
 /// The `K8sRaw` group defined once (motif double cible). `get_api_version` is RENAMED
-/// `get_cluster_version` in script (no alias — the script name is the contract).
-fn k8sraw_fns(target: &mut Target<'_>) {
+/// `get_cluster_version` in script (no alias — the script name is the contract). The
+/// `new_raw` entry captures `ctx` (issue #79): the global face binds [`RAW_CLIENT`],
+/// the instance face binds the client of [`k8s_module_with`].
+fn k8sraw_fns(target: &mut Target<'_>, ctx: &Context) {
     register_type_at::<K8sRaw>(target, "K8sRaw");
     register_free_at(
         target,
@@ -2119,7 +2536,12 @@ fn k8sraw_fns(target: &mut Target<'_>) {
         "new_raw",
         &["/// Builds a `K8sRaw` bound to the shared raw client."],
         &["K8sRaw"],
-        K8sRaw::new,
+        {
+            let ctx = ctx.clone();
+            move || K8sRaw {
+                client: ctx.raw_client(),
+            }
+        },
     );
     register_at(
         target,
@@ -2153,16 +2575,18 @@ fn k8sraw_fns(target: &mut Target<'_>) {
 /// The typed workloads group defined once (motif double cible): four types, each with
 /// one constructor (ns and name mandatory, NO `default` namespace — and the locked
 /// typo `get_deamonset`), three getters and one wait. One sub-list per type (pedantic
-/// `too_many_lines`); the entries stay a single definition.
-fn k8sworkload_fns(target: &mut Target<'_>) {
-    k8sworkload_deploy_fns(target);
-    k8sworkload_daemonset_fns(target);
-    k8sworkload_statefulset_fns(target);
-    k8sworkload_job_fns(target);
+/// `too_many_lines`); the entries stay a single definition. The constructors capture
+/// `ctx` (issue #79): the global faces fetch through [`Context::Global`], the instance
+/// faces through the context of [`k8s_module_with`].
+fn k8sworkload_fns(target: &mut Target<'_>, ctx: &Context) {
+    k8sworkload_deploy_fns(target, ctx);
+    k8sworkload_daemonset_fns(target, ctx);
+    k8sworkload_statefulset_fns(target, ctx);
+    k8sworkload_job_fns(target, ctx);
 }
 
 /// The `K8sDeploy` type entry and its surface.
-fn k8sworkload_deploy_fns(target: &mut Target<'_>) {
+fn k8sworkload_deploy_fns(target: &mut Target<'_>, ctx: &Context) {
     register_type_at::<K8sDeploy>(target, "K8sDeploy");
     register_free_at(
         target,
@@ -2170,7 +2594,12 @@ fn k8sworkload_deploy_fns(target: &mut Target<'_>) {
         "get_deployment",
         &["/// Fetches the Deployment `name` in `namespace` (empty namespace treated as absent)."],
         &["namespace: string", "name: string", "K8sDeploy"],
-        K8sDeploy::get_deployment,
+        {
+            let ctx = ctx.clone();
+            move |namespace: String, name: String| -> RhaiRes<K8sDeploy> {
+                fetch_deployment(&ctx, &namespace, &name)
+            }
+        },
     );
     register_get_at(
         target,
@@ -2205,7 +2634,7 @@ fn k8sworkload_deploy_fns(target: &mut Target<'_>) {
 }
 
 /// The `K8sDaemonSet` type entry and its surface (constructor under the locked typo).
-fn k8sworkload_daemonset_fns(target: &mut Target<'_>) {
+fn k8sworkload_daemonset_fns(target: &mut Target<'_>, ctx: &Context) {
     register_type_at::<K8sDaemonSet>(target, "K8sDaemonSet");
     register_free_at(
         target,
@@ -2215,7 +2644,12 @@ fn k8sworkload_daemonset_fns(target: &mut Target<'_>) {
             "/// Fetches the DaemonSet `name` in `namespace` (typo locked; empty namespace treated as absent).",
         ],
         &["namespace: string", "name: string", "K8sDaemonSet"],
-        K8sDaemonSet::get_deamonset,
+        {
+            let ctx = ctx.clone();
+            move |namespace: String, name: String| -> RhaiRes<K8sDaemonSet> {
+                fetch_daemonset(&ctx, &namespace, &name)
+            }
+        },
     );
     register_get_at(
         target,
@@ -2250,7 +2684,7 @@ fn k8sworkload_daemonset_fns(target: &mut Target<'_>) {
 }
 
 /// The `K8sStatefulSet` type entry and its surface.
-fn k8sworkload_statefulset_fns(target: &mut Target<'_>) {
+fn k8sworkload_statefulset_fns(target: &mut Target<'_>, ctx: &Context) {
     register_type_at::<K8sStatefulSet>(target, "K8sStatefulSet");
     register_free_at(
         target,
@@ -2258,7 +2692,12 @@ fn k8sworkload_statefulset_fns(target: &mut Target<'_>) {
         "get_statefulset",
         &["/// Fetches the StatefulSet `name` in `namespace` (empty namespace treated as absent)."],
         &["namespace: string", "name: string", "K8sStatefulSet"],
-        K8sStatefulSet::get_sts,
+        {
+            let ctx = ctx.clone();
+            move |namespace: String, name: String| -> RhaiRes<K8sStatefulSet> {
+                fetch_statefulset(&ctx, &namespace, &name)
+            }
+        },
     );
     register_get_at(
         target,
@@ -2291,7 +2730,7 @@ fn k8sworkload_statefulset_fns(target: &mut Target<'_>) {
 }
 
 /// The `K8sJob` type entry and its surface (`wait_done`, not `wait_available`).
-fn k8sworkload_job_fns(target: &mut Target<'_>) {
+fn k8sworkload_job_fns(target: &mut Target<'_>, ctx: &Context) {
     register_type_at::<K8sJob>(target, "K8sJob");
     register_free_at(
         target,
@@ -2299,7 +2738,10 @@ fn k8sworkload_job_fns(target: &mut Target<'_>) {
         "get_job",
         &["/// Fetches the Job `name` in `namespace` (empty namespace treated as absent)."],
         &["namespace: string", "name: string", "K8sJob"],
-        K8sJob::get_job,
+        {
+            let ctx = ctx.clone();
+            move |namespace: String, name: String| -> RhaiRes<K8sJob> { fetch_job(&ctx, &namespace, &name) }
+        },
     );
     register_get_at(
         target,
@@ -2435,38 +2877,6 @@ macro_rules! register_k8s_raw {
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use tracing_subscriber::layer::SubscriberExt as _;
-
-    // Capture de warn partagée (patron ./hbs.rs `warn_tests`, repris des tests
-    // clos de k8s.sdd) : couche qui enregistre le seul champ `message` des events,
-    // subscriber confiné au fil courant par `tracing::subscriber::with_default`
-    // (jamais `set_global_default`).
-    #[derive(Clone)]
-    struct WarnSink(Arc<std::sync::Mutex<Vec<String>>>);
-
-    struct WarnMsg(Vec<String>);
-    impl tracing::field::Visit for WarnMsg {
-        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-            if field.name() == "message" {
-                self.0.push(format!("{value:?}"));
-            }
-        }
-    }
-
-    impl<S: tracing::Subscriber> tracing_subscriber::layer::Layer<S> for WarnSink {
-        fn on_event(&self, event: &tracing::Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
-            let mut v = WarnMsg(Vec::new());
-            event.record(&mut v);
-            self.0.lock().unwrap().extend(v.0);
-        }
-    }
-
-    /// Subscriber de capture + journal des messages (à vider après `with_default`).
-    fn warn_capture() -> (impl tracing::Subscriber, Arc<std::sync::Mutex<Vec<String>>>) {
-        let sink: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
-        let sub = tracing_subscriber::registry::Registry::default().with(WarnSink(Arc::clone(&sink)));
-        (sub, sink)
-    }
 
     #[test]
     fn discovery_excludes_aggregated_keeps_local_apiservices() {
@@ -2895,6 +3305,7 @@ mod tests {
                 ns: Some("ns".to_string()),
                 scope: Scope::Namespaced,
                 kind: "ConfigMap".to_string(),
+                ctx: Context::Global,
             },
             handle,
         )
@@ -3627,6 +4038,7 @@ mod tests {
                 Scope::Namespaced
             },
             kind: "Pod".to_string(),
+            ctx: Context::Global,
         };
         let seen2 = Arc::clone(&seen);
         let responder = rt.spawn(async move {
@@ -3675,6 +4087,13 @@ mod tests {
             r#"{{"apiVersion":"v1","kind":"PodList","metadata":{{"resourceVersion":"1"}},"items":[{}]}}"#,
             items.join(",")
         )
+    }
+
+    /// Corps d'un workload servi par GET : apiVersion/kind/metadata.name — le nom relu
+    /// est le dernier segment de l'URL (`spawn_workload_child_api` sert la même forme).
+    fn workload_body(api_version: &str, kind: &str, path: &str) -> String {
+        let name = path.rsplit('/').next().unwrap_or("?");
+        format!(r#"{{"apiVersion":"{api_version}","kind":"{kind}","metadata":{{"name":"{name}"}}}}"#)
     }
 
     // ── Scenario « 404 est une erreur, exist est un ouï-dire du cache » ──────
@@ -3741,6 +4160,7 @@ mod tests {
             ns: None,
             scope: Scope::Cluster,
             kind: String::new(),
+            ctx: Context::Global,
         };
         assert!(!unresolved.exist());
         let mut g = unresolved;
@@ -4042,6 +4462,7 @@ mod tests {
             ns: Some("app".to_string()),
             scope: Scope::Namespaced,
             kind: "Job".to_string(),
+            ctx: Context::Global,
         };
         let seen2 = Arc::clone(&seen);
         let responder = rt.spawn(async move {
@@ -4268,14 +4689,14 @@ mod tests {
             // `update_cache` sur le pont jouable (worker multi-thread) : discovery
             // rate → warn famille E_DISCOVERY_WARN « keeping old cache », AUCUNE
             // panic, CACHE jamais écrit.
-            let (warn_sub, captured) = warn_capture();
-            rt.block_on(rt.spawn(async move {
-                tracing::subscriber::with_default(warn_sub, || {
-                    update_cache();
-                });
-            }))
-            .unwrap();
-            let warns = captured.lock().unwrap().clone();
+            // Capture confinée au fil DANS la tâche spawn (`crate::test_capture`,
+            // `src/test_capture.sdd`) : les évènements reviennent par le JoinHandle.
+            let warns = rt
+                .block_on(rt.spawn(async move {
+                    let ((), events) = crate::test_capture::capture_events(update_cache);
+                    crate::test_capture::messages(&events)
+                }))
+                .unwrap();
             assert!(
                 warns
                     .iter()
@@ -4447,17 +4868,19 @@ mod tests {
             // Le pont de `build_client` exige un worker multi-thread (le runtime
             // temporaire de `rt::block_on` est `current_thread` et le refuserait) :
             // la phase 0 se joue donc sur le worker, comme la phase 1.
-            let (warn_sub, captured) = warn_capture();
-            let disco = rt
+            // Capture confinée au fil DANS la tâche spawn (`crate::test_capture`,
+            // `src/test_capture.sdd`) : le résultat de discovery et les évènements
+            // reviennent par le JoinHandle.
+            let (disco, events) = rt
                 .block_on(rt.spawn(async move {
-                    tracing::subscriber::with_default(warn_sub, || {
-                        crate::rt::block_on(async_populate_cache())
+                    crate::test_capture::capture_events(|| {
+                        crate::rt::block_on(async_populate_cache(&Context::Global))
                             .expect("le pont sert sur le worker")
                             .expect("la discovery réussit SANS exclusions malgré le listage raté")
                     })
                 }))
                 .unwrap();
-            let warns = captured.lock().unwrap().clone();
+            let warns = crate::test_capture::messages(&events);
             assert!(
                 warns
                     .iter()
@@ -5066,6 +5489,7 @@ mod tests {
             ns: None,
             scope: Scope::Cluster,
             kind: String::new(),
+            ctx: Context::Global,
         };
         let mut engine = Engine::new();
         k8s_rhai_register(&mut engine);
@@ -5109,13 +5533,14 @@ mod tests {
         );
         // `update_k8s_crd_cache` présent et branché sur l'update_cache réel : sous
         // current_thread il joue la voie douce (warn du pont), sans panic ni CACHE.
-        let (sub, captured) = warn_capture();
-        tracing::subscriber::with_default(sub, || {
+        // Harnais partagé `crate::test_capture` (`src/test_capture.sdd`) : capture confinée
+        // au fil courant, assertions inchangées.
+        let ((), events) = crate::test_capture::capture_events(|| {
             engine
                 .eval_with_scope::<()>(&mut scope, "update_k8s_crd_cache();")
                 .expect("update_k8s_crd_cache est enregistré : le script passe");
         });
-        let warns = captured.lock().unwrap().clone();
+        let warns = crate::test_capture::messages(&events);
         assert!(
             warns
                 .iter()
@@ -5352,6 +5777,7 @@ mod tests {
             ns: None,
             scope: Scope::Cluster,
             kind: "ghost".to_string(),
+            ctx: Context::Global,
         }
     }
 
@@ -5855,43 +6281,573 @@ mod tests {
             "handle non résolu : exist faux des deux faces"
         );
     }
+
+    // ══ Scenario « instance » (k8s.sdd issue #79) ════════════════════════════
+    // Le contexte d'instance voyage dans le module qu'il enregistre. Trois des
+    // quatre Scenario exigent un état global frais (AUCUN provider posé, ou des
+    // providers posés mais à ne jamais hériter) : le patron des fils ci-dessus
+    // (`spawn_k8s_child`, marqueur + `current_exe` + `--exact`). Le quatrième
+    // (« même surface ») est rejouable en process : l'enregistrement seul n'appelle
+    // rien.
+
+    /// Faux API server d'instance : sert la liste de groupes `/apis`
+    /// (`groups_json`), le cœur `/api` + `/api/v1` (pods namespacés), le listage
+    /// `APIService` (vide — aucune exclusion), le create (POST sur pods → `p1`), le
+    /// get (`p1`), `/version` et les GET de workloads par nom
+    /// (deployments/daemonsets/statefulsets/jobs), et note chaque requête
+    /// `METHODE chemin` dans `seen`. La CRD `acme.io/v1` (`Pod`/`pods`) n'est servie
+    /// que si `acme` : les deux serveurs du Scenario « deux clients » diffèrent sur
+    /// ce point.
+    fn spawn_instance_api(
+        rt: &tokio::runtime::Runtime,
+        handle: tower_test::mock::Handle<http::Request<Body>, http::Response<Body>>,
+        groups_json: &'static str,
+        acme: bool,
+        seen: Seen,
+    ) -> tokio::task::JoinHandle<()> {
+        rt.spawn(async move {
+            let mut handle = std::pin::pin!(handle);
+            loop {
+                let Some((req, send)) = handle.next_request().await else {
+                    return;
+                };
+                let method = req.method().clone();
+                let path = req.uri().path().to_string();
+                let ctype = req
+                    .headers()
+                    .get(http::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                let body = req.into_body().collect_bytes().await.unwrap_or_default();
+                let body_text = String::from_utf8_lossy(&body).into_owned();
+                seen.lock().unwrap().extend(std::iter::once(format!(
+                    "{method} {path}|{ctype}|{body_text}"
+                )));
+                let (status, body): (u16, String) = match (method.as_str(), path.as_str()) {
+                    ("GET", "/apis/apiregistration.k8s.io/v1/apiservices") => (
+                        200,
+                        r#"{"apiVersion":"apiregistration.k8s.io/v1","kind":"APIServiceList","metadata":{"resourceVersion":"1"},"items":[]}"#.to_string(),
+                    ),
+                    ("GET", "/apis") => (
+                        200,
+                        format!(
+                            r#"{{"kind":"APIGroupList","apiVersion":"v1","groups":{groups_json}}}"#
+                        ),
+                    ),
+                    ("GET", "/apis/acme.io/v1") if acme => (
+                        200,
+                        r#"{"kind":"APIResourceList","apiVersion":"v1","groupVersion":"acme.io/v1","resources":[{"name":"pods","singularName":"","namespaced":true,"kind":"Pod","verbs":["get","list","create"]}]}"#.to_string(),
+                    ),
+                    ("GET", "/api") => (
+                        200,
+                        r#"{"kind":"APIVersions","versions":["v1"],"serverAddressByClientCIDRs":[]}"#.to_string(),
+                    ),
+                    ("GET", "/api/v1") => (
+                        200,
+                        r#"{"kind":"APIResourceList","apiVersion":"v1","groupVersion":"v1","resources":[{"name":"pods","singularName":"","namespaced":true,"kind":"Pod","verbs":["get","list","create"]}]}"#.to_string(),
+                    ),
+                    ("POST", p) if p.starts_with("/api/v1/namespaces/") && p.ends_with("/pods") => {
+                        (200, pod_body("p1"))
+                    }
+                    ("GET", p) if p.ends_with("/pods/p1") => (200, pod_body("p1")),
+                    ("GET", "/version") => (
+                        200,
+                        r#"{"major":"1","minor":"31","gitVersion":"v1.31.0"}"#.to_string(),
+                    ),
+                    ("GET", p) if p.contains("/deployments/") => {
+                        (200, workload_body("apps/v1", "Deployment", p))
+                    }
+                    ("GET", p) if p.contains("/daemonsets/") => {
+                        (200, workload_body("apps/v1", "DaemonSet", p))
+                    }
+                    ("GET", p) if p.contains("/statefulsets/") => {
+                        (200, workload_body("apps/v1", "StatefulSet", p))
+                    }
+                    ("GET", p) if p.contains("/jobs/") => (200, workload_body("batch/v1", "Job", p)),
+                    _ => (404, status_body(404, "Not Found")),
+                };
+                send.send_response(http_json(status, &body));
+            }
+        })
+    }
+
+    // Scenario « instance, deux clients ne se mélangent pas » : deux faux apiservers
+    // aux discoveries différentes, un `K8sContext` sur chacun, SANS AUCUN provider
+    // global — un repli sur les statiques ou providers paniquerait « k8s context not
+    // initialized » : la réussite des scripts EST la preuve qu'aucun chemin n'a
+    // touché le contexte global.
+    #[test]
+    fn instance_contexts_do_not_mix_clients_in_a_fresh_process() {
+        const MARKER: &str = "VYVIL_K8S_INSTANCE_TWO_CHILD";
+        if std::env::var_os(MARKER).is_some() {
+            assert!(!context_is_wired(), "processus frais : rien de câblé");
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let (svc_a, handle_a) = tower_test::mock::pair::<http::Request<Body>, http::Response<Body>>();
+            let (svc_b, handle_b) = tower_test::mock::pair::<http::Request<Body>, http::Response<Body>>();
+            let seen_a: Seen = Arc::default();
+            let seen_b: Seen = Arc::default();
+            let acme_groups = r#"[{"name":"acme.io","versions":[{"groupVersion":"acme.io/v1","version":"v1"}],"preferredVersion":{"groupVersion":"acme.io/v1","version":"v1"}}]"#;
+            let resp_a = spawn_instance_api(&rt, handle_a, acme_groups, true, Arc::clone(&seen_a));
+            let resp_b = spawn_instance_api(&rt, handle_b, "[]", false, Arc::clone(&seen_b));
+            // Les clients sont bâtis sur le runtime dédié (le `tower::Buffer` de
+            // `Client::new` se spawn à la construction).
+            let client_a = rt.block_on(async { kube::Client::new(svc_a, "ns") });
+            let client_b = rt.block_on(async { kube::Client::new(svc_b, "ns") });
+            let ctx_a = K8sContext::new(client_a);
+            let ctx_b = K8sContext::new(client_b);
+            // Chaque module résout une ressource, la crée et la lit — sur un worker
+            // (unique pont jouable sans cluster). Le nom relu traverse le script (l'indexation
+            // Rust de `Dynamic` n'existe pas sans la feature rhai appropriée).
+            rt.block_on(rt.spawn(async {
+                let mut engine_a = Engine::new();
+                engine_a.register_static_module("k8s", k8s_module_with(ctx_a).into());
+                let name_a = engine_a
+                    .eval::<String>(
+                        r#"let g = k8s::resource("Pod", "app"); g.create(#{ apiVersion: "v1", kind: "Pod", metadata: #{ name: "p1" } }); g.get("p1").metadata.name"#,
+                    )
+                    .expect("le contexte A résout, crée et lit");
+                assert_eq!(name_a, "p1", "A relit le pod qu'il a créé");
+                // La CRD `acme.io/v1 Pod` n'est connue que de A : A la résout.
+                assert!(
+                    engine_a
+                        .eval::<bool>(r#"k8s::resource("acme.io/v1", "Pod", "app").exist()"#)
+                        .expect("résolution acme.io sous A"),
+                    "A résout la CRD de sa propre discovery"
+                );
+                let mut engine_b = Engine::new();
+                engine_b.register_static_module("k8s", k8s_module_with(ctx_b).into());
+                let name_b = engine_b
+                    .eval::<String>(
+                        r#"let g = k8s::resource("Pod", "app"); g.create(#{ apiVersion: "v1", kind: "Pod", metadata: #{ name: "p1" } }); g.get("p1").metadata.name"#,
+                    )
+                    .expect("le contexte B résout, crée et lit");
+                assert_eq!(name_b, "p1", "B relit le pod qu'il a créé");
+                // …et B ne résout PAS la CRD de A : handle non résolu, `exist` faux
+                // sans erreur (ouï-dire du cache de B seul).
+                assert!(
+                    !engine_b
+                        .eval::<bool>(r#"k8s::resource("acme.io/v1", "Pod", "app").exist()"#)
+                        .expect("résolution acme.io sous B"),
+                    "B ne résout PAS la CRD connue de A seul"
+                );
+            }))
+            .unwrap();
+            resp_a.abort();
+            resp_b.abort();
+            drop(rt);
+            let lines_a = seen_lines(&seen_a);
+            let lines_b = seen_lines(&seen_b);
+            // Chaque requête, discovery comprise, est partie vers son seul serveur
+            // (lignes au format `METHODE chemin|Content-Type|corps`).
+            assert!(
+                lines_a.iter().any(|l| l.starts_with("GET /apis/acme.io/v1|")),
+                "A a fait sa discovery (groupe acme.io) : {lines_a:?}"
+            );
+            assert!(
+                !lines_b.iter().any(|l| l.starts_with("GET /apis/acme.io")),
+                "B n'a JAMAIS touché le groupe de A : {lines_b:?}"
+            );
+            assert!(
+                lines_a
+                    .iter()
+                    .any(|l| l.starts_with("POST /api/v1/namespaces/app/pods|")),
+                "le create de A est allé à A : {lines_a:?}"
+            );
+            assert!(
+                lines_b
+                    .iter()
+                    .any(|l| l.starts_with("POST /api/v1/namespaces/app/pods|")),
+                "le create de B est allé à B : {lines_b:?}"
+            );
+            println!("{CHILD_ASSERTED}");
+            return;
+        }
+        spawn_k8s_child(
+            MARKER,
+            "k8s::tests::instance_contexts_do_not_mix_clients_in_a_fresh_process",
+        );
+    }
+
+    // Scenario « instance, ni labels ni owner hérités » : des providers globaux qui
+    // rendent labels et owner sont posés, et un `K8sContext` nu n'en hérite de RIEN ;
+    // le même contexte avec `with_labels` et `with_owner` porte exactement ceux-là.
+    #[test]
+    fn instance_context_inherits_no_labels_or_owner_in_a_fresh_process() {
+        const MARKER: &str = "VYVIL_K8S_INSTANCE_INHERIT_CHILD";
+        if std::env::var_os(MARKER).is_some() {
+            // Providers globaux posés (Given) : labels {app=web}, owner `owner-uid`
+            // dans `owner-ns`. Le contexte d'instance ne doit jamais les lire.
+            set_get_labels(Box::new(|| Some(json!({"app": "web"}))));
+            set_get_owner(Box::new(|| {
+                Some(
+                    json!({"apiVersion": "apps/v1", "kind": "ReplicaSet", "uid": "owner-uid", "name": "owner"}),
+                )
+            }));
+            set_get_owner_ns(Box::new(|| Some("owner-ns".to_string())));
+            // Factory client qui paniquerait si lue : le contexte d'instance a le
+            // sien, le provider global n'est jamais touché.
+            set_get_client(Box::new(|| {
+                unreachable!("le contexte d'instance ne lit jamais GET_CLIENT")
+            }));
+            crate::set_client_name(|| "child.example.com".to_string());
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let (svc, handle) = tower_test::mock::pair::<http::Request<Body>, http::Response<Body>>();
+            let seen: Seen = Arc::default();
+            let resp = spawn_instance_api(&rt, handle, "[]", false, Arc::clone(&seen));
+            let client = rt.block_on(async { kube::Client::new(svc, "ns") });
+            // Phase 1 — contexte nu : create DANS le namespace de l'owner
+            // (`owner-ns`), celui où la règle d'owner s'appliquerait s'il était hérité.
+            let ctx_nude = K8sContext::new(client.clone());
+            rt.block_on(rt.spawn(async {
+                let mut engine = Engine::new();
+                engine.register_static_module("k8s", k8s_module_with(ctx_nude).into());
+                let _ = engine
+                    .eval::<Dynamic>(
+                        r#"k8s::resource("Pod", "owner-ns").create(#{ apiVersion: "v1", kind: "Pod", metadata: #{ name: "p1" } })"#,
+                    )
+                    .expect("create dans owner-ns sous contexte nu");
+            }))
+            .unwrap();
+            // Phase 2 — le même contexte avec `with_labels` et `with_owner`.
+            let ctx_labeled = K8sContext::new(client)
+                .with_labels(json!({"team": "infra"}))
+                .with_owner(
+                    json!({"apiVersion": "apps/v1", "kind": "ReplicaSet", "uid": "ctx-uid", "name": "ctx-owner"}),
+                    "owner-ns",
+                );
+            rt.block_on(rt.spawn(async {
+                let mut engine = Engine::new();
+                engine.register_static_module("k8s", k8s_module_with(ctx_labeled).into());
+                let _ = engine
+                    .eval::<Dynamic>(
+                        r#"k8s::resource("Pod", "owner-ns").create(#{ apiVersion: "v1", kind: "Pod", metadata: #{ name: "p1" } })"#,
+                    )
+                    .expect("create dans owner-ns sous contexte labelisé");
+            }))
+            .unwrap();
+            resp.abort();
+            drop(rt);
+            // Les corps envoyés : ni labels ni ownerReferences sous contexte nu ;
+            // exactement ceux posés sous contexte labelisé.
+            let posts: Vec<String> = seen_lines(&seen)
+                .into_iter()
+                .filter(|l| l.starts_with("POST "))
+                .collect();
+            assert_eq!(posts.len(), 2, "deux creates attendus : {posts:?}");
+            let body = |line: &String| -> serde_json::Value {
+                serde_json::from_str(line.split('|').nth(2).expect("corps"))
+                    .unwrap_or_else(|e| panic!("corps JSON de « {line} » : {e}"))
+            };
+            let nude = body(&posts[0]);
+            assert!(
+                nude["metadata"].get("labels").is_none(),
+                "ni labels hérités : {nude}"
+            );
+            assert!(
+                nude["metadata"].get("ownerReferences").is_none(),
+                "ni ownerReferences hérités : {nude}"
+            );
+            let labeled = body(&posts[1]);
+            assert_eq!(
+                labeled["metadata"]["labels"],
+                json!({"team": "infra"}),
+                "exactement les labels posés : {labeled}"
+            );
+            assert_eq!(
+                labeled["metadata"]["ownerReferences"],
+                json!([{"apiVersion": "apps/v1", "kind": "ReplicaSet", "uid": "ctx-uid", "name": "ctx-owner"}]),
+                "exactement l'owner posé : {labeled}"
+            );
+            println!("{CHILD_ASSERTED}");
+            return;
+        }
+        spawn_k8s_child(
+            MARKER,
+            "k8s::tests::instance_context_inherits_no_labels_or_owner_in_a_fresh_process",
+        );
+    }
+
+    // Scenario « instance, découverte en échec sans panique » : un faux apiserver
+    // refuse la discovery puis l'accepte ; le premier appel `resource` est une
+    // exception script, le second résout — rien n'est mémorisé, l'appel suivant
+    // réessaie.
+    #[test]
+    fn instance_discovery_failure_is_an_error_not_a_panic_in_a_fresh_process() {
+        const MARKER: &str = "VYVIL_K8S_INSTANCE_DISCO_CHILD";
+        if std::env::var_os(MARKER).is_some() {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let (svc, handle) = tower_test::mock::pair::<http::Request<Body>, http::Response<Body>>();
+            // `/apis` refuse (500) tant que le test n'a pas levé le drapeau :
+            // l'échec puis l'acceptation du second appel sont déterministes.
+            let accept = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let resp = {
+                let accept = Arc::clone(&accept);
+                let hits = Arc::clone(&hits);
+                rt.spawn(async move {
+                    let mut handle = std::pin::pin!(handle);
+                    loop {
+                        let Some((req, send)) = handle.next_request().await else {
+                            return;
+                        };
+                        let path = req.uri().path().to_string();
+                        let (status, body): (u16, String) = match path.as_str() {
+                            "/apis" => {
+                                hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if accept.load(std::sync::atomic::Ordering::Relaxed) {
+                                    (
+                                        200,
+                                        r#"{"kind":"APIGroupList","apiVersion":"v1","groups":[]}"#
+                                            .to_string(),
+                                    )
+                                } else {
+                                    (500, status_body(500, "InternalFailure"))
+                                }
+                            }
+                            "/apis/apiregistration.k8s.io/v1/apiservices" => (
+                                200,
+                                r#"{"apiVersion":"apiregistration.k8s.io/v1","kind":"APIServiceList","metadata":{"resourceVersion":"1"},"items":[]}"#.to_string(),
+                            ),
+                            "/api" => (
+                                200,
+                                r#"{"kind":"APIVersions","versions":["v1"],"serverAddressByClientCIDRs":[]}"#.to_string(),
+                            ),
+                            "/api/v1" => (
+                                200,
+                                r#"{"kind":"APIResourceList","apiVersion":"v1","groupVersion":"v1","resources":[{"name":"pods","singularName":"","namespaced":true,"kind":"Pod","verbs":["get","list"]}]}"#.to_string(),
+                            ),
+                            _ => (
+                                200,
+                                r#"{"apiVersion":"v1","kind":"List","metadata":{"resourceVersion":"9"},"items":[]}"#.to_string(),
+                            ),
+                        };
+                        send.send_response(http_json(status, &body));
+                    }
+                })
+            };
+            let client = rt.block_on(async { kube::Client::new(svc, "ns") });
+            let ctx = K8sContext::new(client);
+            let accept_for_test = Arc::clone(&accept);
+            rt.block_on(rt.spawn(async move {
+                let mut engine = Engine::new();
+                engine.register_static_module("k8s", k8s_module_with(ctx).into());
+                // Premier appel : la discovery rate → exception script, JAMAIS de
+                // panique (toute panique serait capturée ici — et ferait échouer le
+                // test quand même).
+                let first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    engine.eval::<()>(r#"k8s::resource("pods")"#)
+                }));
+                match first {
+                    Ok(Err(e)) => assert!(
+                        e.to_string().contains("K8s error"),
+                        "l'échec de discovery est rendu en exception script : {e}"
+                    ),
+                    Ok(Ok(v)) => panic!("le premier appel doit échouer : {v:?}"),
+                    Err(payload) => panic!(
+                        "panique capturée : la découverte en échec ne doit jamais paniquer ({payload:?})"
+                    ),
+                }
+                // Rien n'est mémorisé : le second appel réessaie la discovery —
+                // acceptée cette fois — et résout.
+                accept_for_test.store(true, std::sync::atomic::Ordering::Relaxed);
+                assert!(
+                    engine
+                        .eval::<bool>(r#"k8s::resource("pods").exist()"#)
+                        .expect("le second appel résout"),
+                    "la ressource résout au second appel"
+                );
+            }))
+            .unwrap();
+            resp.abort();
+            drop(rt);
+            assert!(
+                hits.load(std::sync::atomic::Ordering::Relaxed) >= 2,
+                "l'échec ne doit pas être mémorisé : `/apis` a été touché {} fois, au moins 2 attendues",
+                hits.load(std::sync::atomic::Ordering::Relaxed)
+            );
+            println!("{CHILD_ASSERTED}");
+            return;
+        }
+        spawn_k8s_child(
+            MARKER,
+            "k8s::tests::instance_discovery_failure_is_an_error_not_a_panic_in_a_fresh_process",
+        );
+    }
+
+    // Scenario « instance, raw, workloads et refresh restent sur son client » :
+    // processus neuf SANS AUCUN provider global, un seul faux apiserver d'instance.
+    // Le module d'instance appelle `new_raw().get_url`, les quatre constructeurs de
+    // workloads, `resource(...)` (première résolution) puis `update_crd_cache` :
+    // chaque requête doit partir vers CE serveur — un repli sur le contexte global
+    // paniquerait « k8s context not initialized » (`GET_CLIENT` non posé) et le fils
+    // échouerait — et le refresh doit redemander la discovery à ce serveur.
+    #[test]
+    fn instance_raw_workloads_and_refresh_stay_on_their_client_in_a_fresh_process() {
+        const MARKER: &str = "VYVIL_K8S_INSTANCE_RAW_WL_CHILD";
+        if std::env::var_os(MARKER).is_some() {
+            assert!(!context_is_wired(), "processus frais : rien de câblé");
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let (svc, handle) = tower_test::mock::pair::<http::Request<Body>, http::Response<Body>>();
+            let seen: Seen = Arc::default();
+            let resp = spawn_instance_api(&rt, handle, "[]", false, Arc::clone(&seen));
+            // Le client est bâti sur le runtime dédié (le `tower::Buffer` de
+            // `Client::new` se spawn à la construction).
+            let client = rt.block_on(async { kube::Client::new(svc, "ns") });
+            let ctx = K8sContext::new(client);
+            // Sur un worker (unique pont jouable sans cluster).
+            rt.block_on(rt.spawn(async {
+                let mut engine = Engine::new();
+                engine.register_static_module("k8s", k8s_module_with(ctx).into());
+                // Première résolution : peuple le cache de discovery de l'instance.
+                assert!(
+                    engine
+                        .eval::<bool>(r#"k8s::resource("Pod", "app").exist()"#)
+                        .expect("la résolution passe sur le serveur d'instance"),
+                    "Pod résout par la discovery d'instance"
+                );
+                // Raw : URL verbatim, corps JSON seul — `/version` n'est jamais
+                // demandé par autre chose dans ce flux.
+                assert_eq!(
+                    engine
+                        .eval::<String>(r#"k8s::new_raw().get_url("/version").major"#)
+                        .expect("new_raw().get_url passe"),
+                    "1",
+                    "le corps JSON seul traverse le client d'instance"
+                );
+                // Quatre constructeurs de workloads (typo `get_deamonset` verrouillée) :
+                // chacun relit le nom servi par le serveur d'instance.
+                for (script, want) in [
+                    (
+                        r#"let d = k8s::get_deployment("app", "web"); d.metadata.name"#,
+                        "web",
+                    ),
+                    (
+                        r#"let d = k8s::get_deamonset("app", "d1"); d.metadata.name"#,
+                        "d1",
+                    ),
+                    (
+                        r#"let d = k8s::get_statefulset("app", "db"); d.metadata.name"#,
+                        "db",
+                    ),
+                    (r#"let d = k8s::get_job("app", "j1"); d.metadata.name"#, "j1"),
+                ] {
+                    assert_eq!(
+                        engine.eval::<String>(script).expect("le workload passe"),
+                        want,
+                        "« {script} » relit le nom servi par le serveur d'instance"
+                    );
+                }
+                // Refresh après une première résolution : redemande la discovery.
+                let _ = engine
+                    .eval::<Dynamic>(r"k8s::update_crd_cache()")
+                    .expect("update_crd_cache s'exécute");
+            }))
+            .unwrap();
+            resp.abort();
+            drop(rt);
+            assert!(
+                !context_is_wired(),
+                "aucun chemin du flux n'a câblé le contexte global"
+            );
+            let lines = seen_lines(&seen);
+            // Chaque requête est partie vers le serveur d'instance.
+            for want in [
+                "GET /apis/apiregistration.k8s.io/v1/apiservices|",
+                "GET /version|",
+                "GET /apis/apps/v1/namespaces/app/deployments/web|",
+                "GET /apis/apps/v1/namespaces/app/daemonsets/d1|",
+                "GET /apis/apps/v1/namespaces/app/statefulsets/db|",
+                "GET /apis/batch/v1/namespaces/app/jobs/j1|",
+            ] {
+                assert!(
+                    lines.iter().any(|l| l.starts_with(want)),
+                    "requête attendue {want} absente, vues : {lines:?}"
+                );
+            }
+            // Le refresh a redemandé la discovery : `/apis` touché au moins deux fois
+            // (première résolution + refresh).
+            let apis = lines.iter().filter(|l| l.starts_with("GET /apis|")).count();
+            assert!(
+                apis >= 2,
+                "le refresh redemande la discovery : `GET /apis|` compté {apis} fois, au moins 2 attendues : {lines:?}"
+            );
+            println!("{CHILD_ASSERTED}");
+            return;
+        }
+        spawn_k8s_child(
+            MARKER,
+            "k8s::tests::instance_raw_workloads_and_refresh_stay_on_their_client_in_a_fresh_process",
+        );
+    }
+
+    // Scenario « instance, même surface que le module global » : les deux ensembles
+    // de signatures de fonctions sont égaux (même liste, mêmes noms courts).
+    // Introspection par `collect_fn_metadata` (feature `internals` toujours activée) :
+    // nom, espace de noms et hash — calculé par rhai depuis le nom qualifié ET les types
+    // des paramètres, c'est la surface de signature. Rejouable en process :
+    // l'enregistrement seul n'appelle rien.
+    #[test]
+    fn instance_module_has_the_same_surface_as_the_global_module() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // Le client n'est JAMAIS appelé : le service mock reste sans pilote (l'enregistrement
+        // seul n'appelle rien).
+        let client = rt.block_on(async {
+            let (svc, _handle) = tower_test::mock::pair::<http::Request<Body>, http::Response<Body>>();
+            kube::Client::new(svc, "ns")
+        });
+        let surface_of = |module: Module| -> Vec<String> {
+            let mut engine = Engine::new();
+            engine.register_static_module("k8s", module.into());
+            let mut surface: Vec<String> = engine
+                .collect_fn_metadata(
+                    None,
+                    |f| {
+                        let m = &f.metadata;
+                        Some(format!("{}|{:?}|{}", m.name, m.namespace, m.hash))
+                    },
+                    false,
+                )
+                .into_iter()
+                .collect();
+            surface.sort();
+            surface
+        };
+        let global = surface_of(k8s_module());
+        let instance = surface_of(k8s_module_with(K8sContext::new(client)));
+        assert!(
+            !global.is_empty(),
+            "l'introspection doit voir la surface du module global"
+        );
+        assert_eq!(
+            global, instance,
+            "les deux ensembles de signatures de fonctions sont égaux"
+        );
+    }
 }
 
 /// Verrou du warn d'échec du pont de [`update_cache`] (k8s.sdd `Must`, décision du
-/// développeur principal 2026-10-10) : le `.ok()` muet devient voie douce tracée. Le
-/// captureur reprend le précédent `to_decimal` de ./hbs.rs (`warn_tests`) : couche de
-/// capture du seul champ `message`, subscriber confiné au fil courant par
-/// `tracing::subscriber::with_default` (thread-local), jamais `set_global_default`.
+/// développeur principal 2026-10-10) : le `.ok()` muet devient voie douce tracée. La
+/// capture passe par le harnais partagé `crate::test_capture` (confiné au fil courant,
+/// `src/test_capture.sdd`) — insensible aux warns des autres fils.
 #[cfg(test)]
 mod warn_tests {
     use super::update_cache;
-    use std::sync::{Arc, Mutex};
-    use tracing::field::{Field, Visit};
-    use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
-
-    /// Couche de capture minimale : ne retient que le texte formaté du champ `message` de
-    /// chaque événement — le strict nécessaire pour assertionner le texte et le nombre du
-    /// warn du contrat.
-    struct MessageCapture(Arc<Mutex<Vec<String>>>);
-
-    impl<S: tracing::Subscriber> Layer<S> for MessageCapture {
-        fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
-            let mut visitor = MessageOnly(Vec::new());
-            event.record(&mut visitor);
-            self.0.lock().unwrap().extend(visitor.0);
-        }
-    }
-
-    /// Ne visite que `message` : le warn du contrat n'a que ce champ.
-    struct MessageOnly(Vec<String>);
-
-    impl Visit for MessageOnly {
-        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-            if field.name() == "message" {
-                self.0.push(format!("{value:?}"));
-            }
-        }
-    }
 
     /// Scenario (k8s.sdd `Must`, amendé 2026-10-10) : appel de `update_cache` sur runtime
     /// `current_thread` — le pont `rt::block_on` refuse sans polliner le futur → UN warn de
@@ -5901,13 +6857,10 @@ mod warn_tests {
     /// `populate_cache`) : l'absence de panic EST la preuve observable de l'intégrité.
     #[tokio::test(flavor = "current_thread")]
     async fn update_cache_bridge_failure_emits_one_family_warn_and_keeps_cache() {
-        let captured: Arc<Mutex<Vec<String>>> = Arc::default();
-        let subscriber =
-            tracing_subscriber::registry::Registry::default().with(MessageCapture(Arc::clone(&captured)));
-        tracing::subscriber::with_default(subscriber, || {
+        let ((), events) = crate::test_capture::capture_events(|| {
             update_cache(); // rend unité ; toute panique ferait échouer le test.
         });
-        let warns = captured.lock().unwrap().clone();
+        let warns = crate::test_capture::messages(&events);
         assert_eq!(
             warns.len(),
             1,

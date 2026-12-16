@@ -170,14 +170,14 @@ identical: the documentation is pure metadata, with no second copy of the regist
 | `quantity` | `cpu_millis_of`, `memory_bytes_of` in `core` (Kubernetes `Quantity` parser; the Rhai glue also needs `rhai`) | yes, through `core` |
 | `oci` *(implies `rhai`)* | `Registry` OCI client | yes |
 | `k8s` *(implies `rhai`)* | `DynamicObject`, `K8sObject`, `K8sGeneric`, `K8sRaw`, `K8sDeploy`, `K8sDaemonSet`, `K8sStatefulSet`, `K8sJob` | **no** — manual |
-| `http` *(default, implies `rhai`)* | `RestClient` (HTTP), `json_subset`, `json_equal` | **no** — manual |
+| `http` *(default; needs `rhai` too for the script face)* | `RestClient` (HTTP), `json_subset`, `json_equal` | **no** — manual |
 | `s3` *(implies `rhai`)* | `s3_get_yaml`, `s3_list_keys` | **no** — manual |
 | `metadata` *(implies `rhai`)* | introspection metadata on registered script functions — `///` comments + parameter names (`gen_fn_signatures`, `gen_fn_metadata_to_json`, see above) | n/a — pure metadata, registers nothing of its own |
 | `rt` | public async → sync bridge `rt::block_on` for consumers (see section 15); pulls `tokio` only, does not imply `rhai` | n/a — no Rhai registration |
-| `feeds` *(implies `http`, `rt`, `rhai`)* | the `feeds` module — `feed_read`, `feed_poll` (see section 16) | **no** — manual |
-| `query_client` *(internal; implies `http`, `rt`, `rhai`)* | the shared read kernel the `prometheus` and `loki` connectors are built on (sections 17, 18) — a consumer activates one of those, never this one alone | n/a — Rust API only, registers nothing of its own |
-| `prometheus` *(implies `query_client` → `http`, `rt`, `rhai`)* | the `prometheus` host module — `query`, `query_range` (see section 17) | **no** — the host registers the configured module under its own name |
-| `loki` *(implies `query_client` → `http`, `rt`, `rhai`)* | the `loki` host module — `query_range` (see section 18) | **no** — the host registers the configured module under its own name |
+| `feeds` *(implies `http`, `rt`; needs `rhai` too for the module)* | the `feeds` module — `feed_read`, `feed_poll` (see section 16) | **no** — manual |
+| `query_client` *(internal; implies `http`, `rt`)* | the shared read kernel the `prometheus` and `loki` connectors are built on (sections 17, 18) — a consumer activates one of those, never this one alone | n/a — Rust API only, registers nothing of its own |
+| `prometheus` *(implies `query_client`; needs `rhai` too for the module)* | the `prometheus` host module — `query`, `query_range` (see section 17) | **no** — the host registers the configured module under its own name |
+| `loki` *(implies `query_client`; needs `rhai` too for the module)* | the `loki` host module — `query_range` (see section 18) | **no** — the host registers the configured module under its own name |
 | `diag` *(implies `rt`; needs `rhai` too for the module)* | the `diag` host module — the read client of the vynil instances diagnostic API, `get_item` (see section 19) | **no** — the host registers the configured module under its own name |
 
 ---
@@ -405,7 +405,7 @@ These faces are adopted as durable API (decision on record):
 
 ## 12. HTTP client — module `http` (call manually)
 
-Gated by the `http` Cargo feature (on by default; it implies `rhai`, and `reqwest` is an
+Gated by the `http` Cargo feature (on by default; the script face below needs `rhai` too, and `reqwest` is an
 optional dependency of this crate), but it is **not** called by `Script::new_bare` — register
 it yourself:
 
@@ -522,6 +522,29 @@ once at startup, *before* any script runs — these are `OnceLock`s, not part of
 
 Calling any `k8s` function before this wiring is done will panic (client-name/client lookups use
 `.expect(...)`).
+
+### A host-provided client (several identities or clusters)
+
+`k8s_module_with` builds the same module, same functions and same semantics, over a
+`kube::Client` the host hands over — one instance per identity or cluster, side by side:
+
+```rust
+use vynil_core::k8s::{K8sContext, k8s_module_with};
+
+let context = K8sContext::new(client)           // the only client this module ever uses
+    .with_labels(serde_json::json!({ "app": "demo" }))   // optional
+    .with_owner(owner_reference, "owner-namespace");     // optional
+script.engine.register_static_module("remote", k8s_module_with(context).into());
+```
+
+- The `kube::Client`, labels and owner providers above are never read: no fallback, and no need to
+  wire them. `vynil_core::set_client_name` is still required (field manager of `patch` / `apply`).
+- **No label and no owner reference by default**: a global owner would point at an object missing
+  on another cluster, and garbage collection would delete what was just created.
+- Each context has its own discovery cache, filled on first use. A discovery failure is a script
+  error (not a panic) and is retried on the next call. `remote::update_crd_cache()` refreshes it.
+- The Server-Side-Apply field manager stays `set_client_name`: it names the program, not the identity.
+- Rust side: `context.resource(name, ns)` and `context.raw()`.
 
 ### `DynamicObject`
 
@@ -763,7 +786,7 @@ alone is enough to honour the token.
 
 ## 16. Feature `feeds` — module `feeds` (call manually)
 
-RSS/Atom feed reading (feature `feeds`, off by default; it implies `http`, `rt` and `rhai`).
+RSS/Atom feed reading (feature `feeds`, off by default; it implies `http` and `rt`, and the script module needs `rhai` too).
 Not auto-wired by `Script::new_bare` — the network is never auto-wired:
 
 ```rust
@@ -1037,13 +1060,23 @@ before the server:
   unauthorized (a `401`/`403` of the kube-apiserver: token refused, or no right on the aggregated
   API); `DIAGC-003` unavailable (`503`, or a `404` without a recognized `{code, message}` body:
   aggregated API unavailable or not registered); `DIAGC-004` unreachable (connection refused, DNS,
-  TLS, closed channel — a fixed message that never carries an URL); `DIAGC-005` timeout
+  TLS, closed channel — the message ends with the cause, the deepest error of the source chain, e.g.
+  `Connection refused (os error 111)` or `invalid peer certificate: UnknownIssuer`; an
+  authentication failure reads `authentication failed` and a text holding an URL reads
+  `details withheld`); `DIAGC-005` timeout
   (`DiagConfig::timeout`, applied around the whole send + body read); `DIAGC-006` bad response
   (unexpected status, content type or body). A `{code, message}` whose code is outside the list is
   a `DIAGC-006` too.
 
+Rust-side, `DiagError::Unreachable { cause }` and `DiagError::BadResponse { status, message }`
+(`status` is `Some` as soon as a response was received) expose these as fields. `DiagError` is
+`#[non_exhaustive]`: a `match` on it needs a wildcard arm.
+
 Script-side, an error is a script failure carrying the error's `Display` — code included
-(`DIAGC-001`, `DIAG-002`, …). No message ever carries a token or an URL. The double
+(`DIAGC-001`, `DIAG-002`, …). No message carries a token or an URL with a client built by `kube` (including `bearer_client`).
+Two limits on the `cause` of `DIAGC-004`: a TLS name mismatch quotes the server host name and the
+names of its certificate; and a host that hands over a `kube::Client` made of its own `tower`
+layers is responsible for what their errors say (only a text holding `://` is withheld). The double
 `diag_mock_module(fixtures)` serves the same function from fixtures: see [mocking.md](mocking.md).
 
 ### `bearer_client` — the "user token" case

@@ -81,7 +81,7 @@ The one exception is the accepted holes of the `http` double: `http::get_yaml`,
 
 ---
 
-## 1. `http_mock` — feature `http` (implies `rhai`)
+## 1. `http_mock` — features `http` + `rhai`
 
 Mirrors `RestClient` (see the "HTTP client" section of [rhai_helpers.md](rhai_helpers.md)) under
 the **exact same Rhai type name**, `RestClient` — a script that only talks to `RestClient` is
@@ -243,7 +243,7 @@ twin the names are the same as under the registrar, qualified: `oci::new_registr
 
 ---
 
-## 4. `feeds_mock` — feature `feeds` (implies `http`, `rt`, `rhai`)
+## 4. `feeds_mock` — features `feeds` + `rhai`
 
 ```rust
 pub fn feeds_mock_rhai_register(engine: &mut Engine, fixtures: Vec<FeedFixture>)
@@ -285,7 +285,7 @@ module and under this double.
 
 ---
 
-## 5. `prometheus_mock` — feature `prometheus` (implies `query_client` → `http`, `rt`, `rhai`)
+## 5. `prometheus_mock` — features `prometheus` + `rhai`
 
 ```rust
 pub fn prometheus_mock_module(fixtures: Vec<PrometheusFixture>) -> Module
@@ -318,7 +318,7 @@ double, and returns the same form.
 
 ---
 
-## 6. `loki_mock` — feature `loki` (implies `query_client` → `http`, `rt`, `rhai`)
+## 6. `loki_mock` — features `loki` + `rhai`
 
 ```rust
 pub fn loki_mock_module(fixtures: Vec<LokiFixture>) -> Module

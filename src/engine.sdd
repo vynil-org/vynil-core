@@ -35,7 +35,7 @@ References:
     @crate::password::password_rhai_register ; `crypto` câble
     @crate::hashes::crypto_hashes_rhai_register puis @crate::key::key_rhai_register ; `oci`
     câble @crate::oci::oci_rhai_register ; `k8s`/`s3`/`http` n'activent AUCUN appel
-    d'enregistrement ici mais impliquent `rhai` et donc l'existence du module. Les
+    d'enregistrement ici (`k8s`/`s3` impliquent `rhai` et donc l'existence du module ; `http` non). Les
     enregistreurs @crate::http::http_rhai_register, @crate::k8s::{k8sgeneric,k8sraw,
     k8sworkload}_rhai_register, @crate::s3::s3_rhai_register et les trois
     @crate::*_mock_*_rhai_register ne sont appelés nulle part depuis ./engine.rs.
@@ -60,7 +60,7 @@ References:
 Must:
   N'exister que sous la porte `rhai` : structure, méthodes, fonctions libres et ré-exports
     @rhai de la ligne 25-29 sont tous sous `#[cfg(feature = "rhai")]` au niveau module ;
-    les features qui impliquent `rhai` (`k8s`, `oci`, `s3`, `http`, `hbs-scripting`)
+    les features qui impliquent `rhai` (`k8s`, `oci`, `s3`, `hbs-scripting`)
     exposent donc le module transitivement.
   Appliquer dans @crate::engine::Script::new_bare l'ordre EXACT (l. 201-235) :
     @rhai::Engine::new + @rhai::Scope::new vides ; construction d'une
@@ -530,6 +530,8 @@ Tasks:
     `core`, `host`, `crypto`, `semver`, `password`, `oci` sous leurs features, dans cet ordre. Tests
     d'abord : une table écrite à la main (nom global → nom de module → méthode/libre) par module,
     comparée à l'introspection de l'engine et du module. Cocher dans le même commit que les jumelles.
+  [x] Remplacer le harnais local de capture `tracing` de ./engine.rs par @crate::test_capture (issue #80) : mêmes
+    assertions, plus aucun appel direct à `with_default`. Voir ./test_capture.sdd.
 
 Scenario: sans rhai le module n'existe pas
   Given la crate compilée `--no-default-features` (sans `rhai`)

@@ -6,6 +6,9 @@
 //! `tokio`, no configuration seen by the double or the script. A script written against the real
 //! module runs unmodified under this one (`vyvil-core.sdd`, criterion « soit le réel, soit le
 //! double »).
+//!
+//! Like the Rhai face it doubles, the module exists under `prometheus` AND `rhai` only
+//! (issue #78) — it is a Rhai-only test double.
 
 use std::sync::Arc;
 

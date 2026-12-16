@@ -13,7 +13,7 @@ Owns:
   ./lib.rs
 
 References:
-  ./vyvil-core.sdd — graphe de features (`k8s`/`oci`/`s3`/`http` impliquent `rhai`,
+  ./vyvil-core.sdd — graphe de features (`k8s`/`oci`/`s3` impliquent `rhai`, pas `http` ni les clients de protocole,
     `hbs-scripting` isolable), frontières de crate (aucun client_name par défaut, aucune
     CRD, aucune dépendance à vynil/kuberest/kydah) ;
   ./tooling.sdd — harnais `[lints]` de ../Cargo.toml et l'exemption `cfg(test)` portée par
@@ -197,7 +197,7 @@ Must not:
   Re-contractualiser le harnais `[lints]` ni le mécanisme d'exemption `cfg(test)` —
     ./tooling.sdd les détient.
   Encoder un gate croisé `cfg(all(feature = ...))` dans une déclaration de module, de
-    variante ou de fonction : les implications `k8s`/`oci`/`s3`/`http` ⇒ `rhai` sont portées par
+    variante ou de fonction : les implications `k8s`/`oci`/`s3` ⇒ `rhai` sont portées par
     ../Cargo.toml seul. Seule exception de déclaration : `pub mod diag_mock;` sous
     `cfg(all(feature = "diag", feature = "rhai"))`, car `diag` n'implique pas `rhai`. Le doctest « Quick start » de la doc de crate est la seule occurrence
     admise d'un gate croisé `all(...)` porté par la racine elle-même. Ce gate s'exprime par un
@@ -426,6 +426,10 @@ Tasks:
     table de doc des features de ./lib.rs et la rustdoc des deux modules disent que `diag` n'implique plus `rhai`
     (le noyau en est indépendant ; module d'hôte et double demandent `rhai` en plus) ; `Must` / `Exposes` /
     `References` à la clôture. Cochée dans le même commit que ./diag.sdd.
+  [x] Déclarer `#[cfg(test)] mod test_capture;` dans ./lib.rs (issue #80). Jumelle de « Créer
+    ./test_capture.rs » de ./test_capture.sdd.
+  [x] Issue #78 : gates des mocks `http_mock`, `prometheus_mock`, `loki_mock`, `feeds_mock` sur leur feature ET
+    `rhai`, table de doc des features de ./lib.rs à jour.
 
 Scenario: error_chain remonte la source de l'extérieur vers la racine
   Given une erreur à trois niveaux calquée sur un échec DNS reqwest

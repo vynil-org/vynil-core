@@ -22,14 +22,17 @@ Owns:
 References:
   ./http.sdd — @crate::http::RestClient : le client sait déjà poser bearer, basic, mTLS, CA du
     serveur et en-têtes (`X-Scope-OrgID`) ; le noyau le CONSTRUIT côté hôte et ne l'expose jamais
-    au script. La feature `query_client` (noyau partagé, types publics) implique `http`, `rt` et `rhai`.
+    au script. La feature `query_client` (noyau partagé, types publics) implique `http` et `rt`, pas `rhai`.
   ./rt.sdd — @crate::rt::block_on : pont async → sync de la lecture en flux.
   ./prometheus.sdd, ./loki.sdd — les deux consommateurs.
   ./lib.sdd — déclarant (gate `query_client`) et variante @variant-Error::Query (tâche jumelle).
   ../vyvil-core.sdd — features `query_client`, `prometheus`, `loki` de ../Cargo.toml.
 
 Must:
-  N'exister que sous la feature `query_client` (`query_client = ["http", "rt", "rhai"]`, hors
+  Séparer noyau et face script (issue #78) : sous `query_client` seule, le noyau Rust compile, se teste et
+    `cargo tree -i rhai` ne trouve pas `rhai` ; n'existent que sous `query_client` + `rhai` : toute conversion vers ou depuis un type @rhai. Avec `rhai`,
+    chemins, signatures et comportement sont inchangés.
+  N'exister que sous la feature `query_client` (`query_client = ["http", "rt"]`, hors
     `default`, documentée comme noyau PARTAGÉ (et non plus interne, décision 2026-11-20 « Rust
     first ») : ses types sont publics et stables ; les consommateurs activent `prometheus` ou `loki`, qui
     l'impliquent).
@@ -163,6 +166,8 @@ Tasks:
     rendu en erreur explicite. Clos (synthèse validator verte, 2026-11-20) : `run_blocking` est gated
     `#[cfg(any(feature = "prometheus", feature = "loki"))]` (le noyau seul n'a aucun appelant, et un `allow`
     est proscrit par le harnais) ; un troisième client l'étendra.
+  [x] Découpler de `rhai` (issue #78) selon le premier `Must` : tests d'abord, les tests de script gatés
+    sur `rhai`, le noyau testé sans lui. Jumelles : ../vyvil-core.sdd, ./lib.sdd, ../tooling.sdd.
 
 Scenario: plage dépassant le plafond de points
   Given `max_points = 1000` et une plage de 7 jours
@@ -219,3 +224,8 @@ Scenario: run_blocking ne propage jamais une panique du job
 Done when:
   Chaque Scenario est un test vert, la batterie de ../tooling.sdd passe, et les tâches jumelles de
     ./prometheus.sdd et ./loki.sdd sont cochées dans le même commit.
+
+Scenario: noyau sans rhai (query_client)
+  Given la crate compilée avec la seule feature `query_client`, sans `default`
+  Then le noyau Rust compile, ses tests passent, et `rhai` est absent du graphe
+  And avec `query_client` + `rhai` la face script existe sous les mêmes chemins

@@ -549,55 +549,22 @@ mod tests {
 /// (`String("999")`), et après DEUX warns au même texte sur le nombre `8` (`Number(8)` × 2,
 /// double coercion mesurée par le `validator`). Le helper n'est pas gated `crypto` : ce module
 /// est au `#[cfg(test)]` nu pour que le verrou joue sous la porte `hbs` seule comme sous
-/// `hbs` + `crypto`. Le captureur reste confiné au fil du test —
-/// `tracing::subscriber::with_default` (thread-local), jamais `set_global_default` — donc
-/// insensible aux warns des autres fils (les tests Rust tournent en parallèle).
+/// `hbs` + `crypto`. La capture passe par le harnais partagé `crate::test_capture`
+/// (confiné au fil courant, `src/test_capture.sdd`) — insensible aux warns des autres fils.
 #[cfg(test)]
 mod warn_tests {
     use super::HandleBars;
     use serde_json::Value;
-    use std::sync::{Arc, Mutex};
-    use tracing::field::{Field, Visit};
-    use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 
-    /// Couche de capture minimale : ne retient que le texte formaté du champ `message` de
-    /// chaque événement — ni format `fmt`, ni niveau, ni cible, ni horodatage — le strict
-    /// nécessaire pour assertionner le texte et le nombre des warns du contrat.
-    struct MessageCapture(Arc<Mutex<Vec<String>>>);
-
-    impl<S: tracing::Subscriber> Layer<S> for MessageCapture {
-        fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
-            let mut visitor = MessageOnly(Vec::new());
-            event.record(&mut visitor);
-            self.0.lock().unwrap().extend(visitor.0);
-        }
-    }
-
-    /// Ne visite que `message` : les warns des helpers n'ont que ce champ, les autres (s'il y
-    /// en avait) sont ignorés comme le contrat ne les nomme pas.
-    struct MessageOnly(Vec<String>);
-
-    impl Visit for MessageOnly {
-        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-            if field.name() == "message" {
-                self.0.push(format!("{value:?}"));
-            }
-        }
-    }
-
-    /// Rend `template` sous le subscriber de capture confiné au fil courant et retourne la
+    /// Rend `template` sous le harnais partagé `crate::test_capture` et retourne la
     /// sortie rendue avec les textes de warn capturés, dans l'ordre d'émission.
     fn render_with_warn_capture(template: &str) -> (String, Vec<String>) {
-        let captured: Arc<Mutex<Vec<String>>> = Arc::default();
-        let subscriber =
-            tracing_subscriber::registry::Registry::default().with(MessageCapture(Arc::clone(&captured)));
         let mut hbs = HandleBars::new();
-        let out = tracing::subscriber::with_default(subscriber, || {
+        let (out, events) = crate::test_capture::capture_events(|| {
             hbs.render(template, &Value::Null)
                 .expect("to_decimal must never fail the render")
         });
-        let warns = captured.lock().unwrap().clone();
-        (out, warns)
+        (out, crate::test_capture::messages(&events))
     }
 
     /// Contrat `to_decimal` (Scenario `to_decimal` de `hbs.sdd`, double site de warn consigné
@@ -820,49 +787,20 @@ mod dir_skip_tests {
 
 /// Captureur de `warn` confiné au fil, partagé par les modules de tests ajoutés ici pour
 /// assertionner un warn LÀ OÙ `hbs.sdd` le nomme (précédents : `warn_tests` de ce fichier,
-/// harnais de `src/engine.rs`). Thread-local (`tracing::subscriber::with_default`, jamais
-/// `set_global_default`) — les tests Rust tournent en parallèle. Le module `warn_tests`
-/// garde le sien, non réécrit.
+/// harnais de `src/engine.rs`). Passe par le harnais partagé `crate::test_capture`
+/// (confiné au fil courant, `src/test_capture.sdd`) — les tests Rust tournent en parallèle.
 #[cfg(test)]
 mod warn_capture {
     use super::HandleBars;
     use crate::Result;
-    use std::sync::{Arc, Mutex};
-    use tracing::field::{Field, Visit};
-    use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 
-    /// Couche de capture minimale : ne retient que le texte formaté du champ `message`
-    /// (le strict nécessaire pour assertionner présence/texte/nombre des warns du contrat).
-    struct MessageCapture(Arc<Mutex<Vec<String>>>);
-
-    impl<S: tracing::Subscriber> Layer<S> for MessageCapture {
-        fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
-            let mut visitor = MessageOnly(Vec::new());
-            event.record(&mut visitor);
-            self.0.lock().unwrap().extend(visitor.0);
-        }
-    }
-
-    struct MessageOnly(Vec<String>);
-
-    impl Visit for MessageOnly {
-        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-            if field.name() == "message" {
-                self.0.push(format!("{value:?}"));
-            }
-        }
-    }
-
-    /// Rend `template` sous le subscriber de capture confiné au fil courant ; retourne le
-    /// résultat du rendu (jamais consommé par `expect` ici — la voie dur/soft est justement
-    /// ce que plusieurs verrous assertionnent) et les textes de warn capturés, dans l'ordre.
+    /// Rend `template` sous le harnais partagé ; retourne le résultat du rendu (jamais
+    /// consommé par `expect` ici — la voie dur/soft est justement ce que plusieurs verrous
+    /// assertionnent) et les textes de warn capturés, dans l'ordre.
     pub fn render_with_warn_capture(hbs: &mut HandleBars, template: &str) -> (Result<String>, Vec<String>) {
-        let captured: Arc<Mutex<Vec<String>>> = Arc::default();
-        let subscriber =
-            tracing_subscriber::registry::Registry::default().with(MessageCapture(Arc::clone(&captured)));
-        let out =
-            tracing::subscriber::with_default(subscriber, || hbs.render(template, &serde_json::Value::Null));
-        (out, captured.lock().unwrap().clone())
+        let (out, events) =
+            crate::test_capture::capture_events(|| hbs.render(template, &serde_json::Value::Null));
+        (out, crate::test_capture::messages(&events))
     }
 }
 

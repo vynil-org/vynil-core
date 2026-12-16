@@ -1094,6 +1094,10 @@ mod tests {
     // le module Rhai d'hôte est la tâche des futurs prometheus.sdd / loki.sdd)
     // ══════════════════════════════════════════════════════════════════════
 
+    // Le script `new_bare` n'existe que sous `rhai` : le verrou du scénario est
+    // gaté comme lui, les faces script de prometheus/loki jouent la même
+    // absence depuis leurs propres modules (issue #78).
+    #[cfg(feature = "rhai")]
     #[test]
     fn new_bare_knows_no_query_client_surface() {
         let mut script = crate::Script::new_bare(vec![]);

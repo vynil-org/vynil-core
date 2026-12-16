@@ -277,6 +277,11 @@ Tasks:
     de `rhai` » de ./src/diag.sdd) — `diag` n'implique plus `rhai` (table des features, entête de la section 19 et
     de la section 7 du mock, ligne du README), le noyau Rust est utilisable sans moteur de script, le module d'hôte
     et le double demandent `rhai` en plus. Jumelle de ./src/diag.sdd, cochée dans le même commit.
+  [x] Suivre `0.11.0` (issue #81) : extraits `vynil-core = "0.11"` de ./README.md ; dans les pages de
+    ./docs/, ce qui décrit `Unreachable` et `BadResponse` de `diag`.
+  [x] Documenter `k8s_module_with` et `K8sContext` (issue #79) dans la section `k8s` de ./docs/rhai_helpers.md.
+  [x] Issue #78 : ./README.md et ./docs/ disent que `http`, `prometheus`, `loki` et `feeds` n'impliquent
+    plus `rhai`, et que la face script le demande.
 
 Done when:
   Les trois pages et ./README.md ne contiennent plus une phrase contredisant la spec d'un module,

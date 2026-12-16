@@ -1,9 +1,11 @@
 //! Read connector for Prometheus-compatible APIs (Prometheus, Mimir, Thanos, VictoriaMetrics),
 //! built on the shared kernel [`crate::query_client`] (issue vynil-org/vynil-core#57).
 //!
-//! It exposes Rhai a HOST MODULE: the host builds a [`crate::query_client::QueryClient`], derives
-//! a [`rhai::Module`] from [`crate::prometheus::prometheus_module`] and registers it under the
-//! name it chooses (`rhai::Engine::register_static_module`). The script passes only the query and
+//! The Rust core (`PrometheusClient`, `SeriesResult`, the decode pipeline) stands under the
+//! `prometheus` feature alone (issue #78). The Rhai face additionally needs `rhai`: it exposes
+//! a HOST MODULE — the host builds a [`crate::query_client::QueryClient`], derives a `rhai::Module`
+//! from `prometheus_module` and registers it under the name it chooses
+//! (`rhai::Engine::register_static_module`). The script passes only the query and
 //! the time range; it never sees a token, a URL or another tenant. There is deliberately NO
 //! global `prometheus_rhai_register` registrar: a client is bound to one configured instance,
 //! with no handle type script-side (motivated exception to the registrar-and-twin rule,
@@ -16,18 +18,18 @@
 //! `t` is an `i64` of UTC milliseconds strictly increasing within a series, `v` a finite `f64`
 //! or `()` (a `NaN` from the server becomes a hole; `±Inf` fails the call in `NonFinite`).
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, time::Duration};
 
+#[cfg(feature = "rhai")]
 use rhai::{Array, Dynamic, FnNamespace, FuncRegistration, ImmutableString, Map, Module};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Error, RhaiRes,
-    chrono::DateTimeHandler,
-    engine::documented,
+    Error,
     query_client::{QueryClient, QueryError, QueryOutcome, run_blocking},
-    rhai_err, rhai_err_str,
 };
+#[cfg(feature = "rhai")]
+use crate::{RhaiRes, chrono::DateTimeHandler, engine::documented, rhai_err, rhai_err_str};
 
 /// One series of the normalized output, the Rust-side form aligned by design with the vanyline
 /// widget engine's `timeseries` type.
@@ -51,6 +53,8 @@ pub struct SeriesResult {
 
 impl SeriesResult {
     /// The normalized shape as a script `map`: `{ series: [...], truncated: bool }`.
+    #[cfg(feature = "rhai")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "rhai")))]
     #[must_use]
     pub fn to_rhai_map(&self) -> Map {
         let series: Array = self
@@ -84,12 +88,14 @@ impl SeriesResult {
     }
 }
 
+#[cfg(feature = "rhai")]
 impl From<&SeriesResult> for Map {
     fn from(value: &SeriesResult) -> Self {
         value.to_rhai_map()
     }
 }
 
+#[cfg(feature = "rhai")]
 impl From<SeriesResult> for Map {
     fn from(value: SeriesResult) -> Self {
         value.to_rhai_map()
@@ -147,39 +153,50 @@ impl PrometheusClient {
     }
 }
 
+// ── Face script (issue #78) ─────────────────────────────────────────────────
+//
+// Gated `rhai` in its entirety: the kernel above keeps no Rhai type in any of its signatures,
+// `rhai` is what wires the host module and its mock twin (prometheus.sdd, `Must`).
+
+#[cfg(feature = "rhai")]
 /// What a streaming read is served by: the live kernel client, or the fixture table of the mock
 /// (the `prometheus_mock` twin, same module shape and same output forms).
 pub(crate) enum Backend {
     /// Real connector over the query kernel.
     Live(QueryClient),
     /// Fixture table of the mock: (expression → normalized response), no network.
-    Fixtures(Arc<Vec<(String, SeriesResult)>>),
+    Fixtures(std::sync::Arc<Vec<(String, SeriesResult)>>),
 }
 
+#[cfg(feature = "rhai")]
 impl Clone for Backend {
     fn clone(&self) -> Self {
         match self {
             Self::Live(client) => Self::Live(client.clone()),
-            Self::Fixtures(pairs) => Self::Fixtures(Arc::clone(pairs)),
+            Self::Fixtures(pairs) => Self::Fixtures(std::sync::Arc::clone(pairs)),
         }
     }
 }
 
 /// `///` comment and parameter names of `query` (carried under `metadata` only, one source for
 /// the real module and its mock twin).
+#[cfg(feature = "rhai")]
 pub(crate) const QUERY_DOC: &[&str] = &[
     "/// Instant query `expr` at `time` (i64 UTC milliseconds or DateTimeHandler), in the",
     "/// normalized form: one point per series. Fails as a script error on invalid input, and",
     "/// typably on query errors (QUERY-001..009).",
 ];
+#[cfg(feature = "rhai")]
 pub(crate) const QUERY_PARAMS: &[&str] = &["expr: string", "time: i64|DateTimeHandler", "map"];
 
 /// `///` comment and parameter names of `query_range` (same single source for both twins).
+#[cfg(feature = "rhai")]
 pub(crate) const QUERY_RANGE_DOC: &[&str] = &[
     "/// Range query `expr` from `start` to `end` (i64 UTC milliseconds or DateTimeHandler) at",
     "/// Prometheus duration `step` (or \"auto\"). Fails as a script error on invalid input or",
     "/// end < start, and typably on query errors (QUERY-001..009).",
 ];
+#[cfg(feature = "rhai")]
 pub(crate) const QUERY_RANGE_PARAMS: &[&str] = &[
     "expr: string",
     "start: i64|DateTimeHandler",
@@ -191,6 +208,8 @@ pub(crate) const QUERY_RANGE_PARAMS: &[&str] = &[
 /// Host module of the connector: the script functions `query` and `query_range` bound to
 /// `client`, registrable by [`rhai::Engine::register_static_module`] under the host's chosen
 /// name. There is no global registrar by design (`prometheus.sdd`).
+#[cfg(feature = "rhai")]
+#[cfg_attr(docsrs, doc(cfg(feature = "rhai")))]
 #[must_use]
 pub fn prometheus_module(client: QueryClient) -> Module {
     let mut module = Module::new();
@@ -201,6 +220,7 @@ pub fn prometheus_module(client: QueryClient) -> Module {
 /// Poses the two script functions of the host-module shape on `module`, over one `backend`.
 /// Shared verbatim by [`prometheus_module`] and `prometheus_mock_module` so the two expose the
 /// same names, metadata and output forms.
+#[cfg(feature = "rhai")]
 pub(crate) fn set_query_fns(module: &mut Module, backend: Backend) {
     let query_backend = backend.clone();
     let _ = documented(
@@ -224,6 +244,7 @@ pub(crate) fn set_query_fns(module: &mut Module, backend: Backend) {
     );
 }
 
+#[cfg(feature = "rhai")]
 fn query_impl(backend: &Backend, expr: &str, time: &Dynamic) -> RhaiRes<Map> {
     match backend {
         Backend::Live(client) => {
@@ -236,6 +257,7 @@ fn query_impl(backend: &Backend, expr: &str, time: &Dynamic) -> RhaiRes<Map> {
     }
 }
 
+#[cfg(feature = "rhai")]
 fn query_range_impl(
     backend: &Backend,
     expr: &str,
@@ -299,6 +321,7 @@ fn query_range_sync(
 }
 
 /// Response of the mock backend: the fixture whose expression matches, first entry wins.
+#[cfg(feature = "rhai")]
 fn fixture_response(pairs: &[(String, SeriesResult)], expr: &str) -> RhaiRes<Map> {
     pairs
         .iter()
@@ -308,6 +331,7 @@ fn fixture_response(pairs: &[(String, SeriesResult)], expr: &str) -> RhaiRes<Map
 }
 
 /// A time bound: `i64` UTC milliseconds, or a [`DateTimeHandler`] read through its UTC instant.
+#[cfg(feature = "rhai")]
 fn time_to_ms(what: &str, value: &Dynamic) -> RhaiRes<i64> {
     if let Ok(millis) = value.as_int() {
         return Ok(millis);
@@ -322,6 +346,7 @@ fn time_to_ms(what: &str, value: &Dynamic) -> RhaiRes<i64> {
 
 /// A `step`: `"auto"` (the kernel adapts it) or one Prometheus duration (`500ms`, `30s`, `5m`,
 /// `1h`, `1d`, `1w`, `1y` — value and unit, positive and representable).
+#[cfg(feature = "rhai")]
 fn parse_step(step: &str) -> RhaiRes<Option<Duration>> {
     let trimmed = step.trim();
     if trimmed.eq_ignore_ascii_case("auto") {
@@ -557,12 +582,14 @@ enum RawItem {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::query_client::{QueryAuth, QueryClientConfig, QueryLimits};
+    #[cfg(feature = "rhai")] use crate::query_client::QueryAuth;
+    use crate::query_client::{QueryClientConfig, QueryLimits};
     use httpmock::{MockServer, prelude::GET};
-    use rhai::{Engine, Scope};
+    #[cfg(feature = "rhai")] use rhai::{Engine, Scope};
     use serde_json::{Value as Json, json};
 
     const T0: i64 = 1_700_000_000_000; // ms UTC
+    #[cfg(feature = "rhai")]
     const SECRET: &str = "s3cr3t";
 
     fn set_name() {
@@ -577,6 +604,7 @@ mod tests {
         .expect("config valide")
     }
 
+    #[cfg(feature = "rhai")]
     fn metrics_engine(module: Module) -> Engine {
         let mut engine = Engine::new();
         engine.register_static_module("metrics", module.into());
@@ -588,6 +616,7 @@ mod tests {
     }
 
     // Navigation des sorties de script côté Rust : Dynamic ne s'indexe pas en Rust.
+    #[cfg(feature = "rhai")]
     fn key(v: &Dynamic, k: &str) -> Dynamic {
         v.clone()
             .cast::<Map>()
@@ -596,6 +625,7 @@ mod tests {
             .map(|(_, d)| d)
             .expect("la clé est présente dans la map")
     }
+    #[cfg(feature = "rhai")]
     fn at(v: &Dynamic, i: usize) -> Dynamic {
         v.clone()
             .into_array()
@@ -604,9 +634,11 @@ mod tests {
             .nth(i)
             .expect("index dans le tableau")
     }
+    #[cfg(feature = "rhai")]
     fn as_i64(v: &Dynamic) -> i64 {
         v.as_int().unwrap_or_else(|e| panic!("i64 attendu : {e}"))
     }
+    #[cfg(feature = "rhai")]
     fn as_f64(v: &Dynamic) -> f64 {
         v.as_float().unwrap_or_else(|e| panic!("f64 attendu : {e}"))
     }
@@ -627,6 +659,7 @@ mod tests {
     // Scenario « requête instantanée et requête de plage nominales »
     // ══════════════════════════════════════════════════════════════════════
 
+    #[cfg(feature = "rhai")]
     #[tokio::test(flavor = "multi_thread")]
     async fn scenario_instantanee_et_plage_nominales() {
         set_name();
@@ -685,6 +718,7 @@ mod tests {
         range.assert_calls(1);
     }
 
+    #[cfg(feature = "rhai")]
     #[tokio::test(flavor = "multi_thread")]
     async fn scenario_bornes_en_datetimehandler() {
         use chrono::{TimeZone, Utc};
@@ -716,6 +750,7 @@ mod tests {
     // Scenario « trous et valeurs non finies »
     // ══════════════════════════════════════════════════════════════════════
 
+    #[cfg(feature = "rhai")]
     #[tokio::test(flavor = "multi_thread")]
     async fn scenario_nan_devient_trou_et_serie_reste_rendue() {
         set_name();
@@ -741,6 +776,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "rhai")]
     #[tokio::test(flavor = "multi_thread")]
     async fn scenario_plus_infini_echoue_en_non_finite() {
         set_name();
@@ -764,6 +800,7 @@ mod tests {
     // Scenario « série vide, plusieurs séries, étiquettes absentes »
     // ══════════════════════════════════════════════════════════════════════
 
+    #[cfg(feature = "rhai")]
     #[tokio::test(flavor = "multi_thread")]
     async fn scenario_serie_vide_trois_series_et_labels_absents() {
         set_name();
@@ -834,6 +871,7 @@ mod tests {
     // Scenario « dépassement de plafond »
     // ══════════════════════════════════════════════════════════════════════
 
+    #[cfg(feature = "rhai")]
     #[tokio::test(flavor = "multi_thread")]
     async fn scenario_max_series_tronque_rend_deux_series_et_truncated() {
         set_name();
@@ -874,6 +912,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "rhai")]
     #[tokio::test(flavor = "multi_thread")]
     async fn scenario_pas_auto_qui_s_adapte() {
         set_name();
@@ -906,6 +945,7 @@ mod tests {
         m.assert_calls(1);
     }
 
+    #[cfg(feature = "rhai")]
     #[tokio::test(flavor = "multi_thread")]
     async fn scenario_pas_explicite_trop_fin_step_too_fine() {
         set_name();
@@ -937,6 +977,7 @@ mod tests {
     // Scenario « syntaxe PromQL invalide »
     // ══════════════════════════════════════════════════════════════════════
 
+    #[cfg(feature = "rhai")]
     #[tokio::test(flavor = "multi_thread")]
     async fn scenario_syntaxe_promql_invalide_sans_jeton() {
         set_name();
@@ -972,6 +1013,7 @@ mod tests {
     // Scenario « tenant et jeton non exposés »
     // ══════════════════════════════════════════════════════════════════════
 
+    #[cfg(feature = "rhai")]
     #[tokio::test(flavor = "multi_thread")]
     async fn scenario_tenant_et_jeton_reseau_seuls() {
         set_name();
@@ -1023,6 +1065,7 @@ mod tests {
     // Scenario « même script sous le vrai module et sous le mock »
     // ══════════════════════════════════════════════════════════════════════
 
+    #[cfg(feature = "rhai")]
     #[tokio::test(flavor = "multi_thread")]
     async fn scenario_meme_script_sous_le_reel_et_le_mock() {
         set_name();
@@ -1066,7 +1109,7 @@ mod tests {
     // Scenario « fonctions documentées sous metadata (prometheus) »
     // ══════════════════════════════════════════════════════════════════════
 
-    #[cfg(feature = "metadata")]
+    #[cfg(all(feature = "metadata", feature = "rhai"))]
     #[test]
     fn scenario_fonctions_documentees_sous_metadata() {
         // Le client ne sert aucune requête ici : l'adresse n'est jamais touchée.
@@ -1112,6 +1155,7 @@ mod tests {
     // Verrous des Must/Handles sans Scenario propre
     // ══════════════════════════════════════════════════════════════════════
 
+    #[cfg(feature = "rhai")]
     #[tokio::test(flavor = "multi_thread")]
     async fn scalaire_donne_une_serie_sans_labels() {
         set_name();
@@ -1135,6 +1179,7 @@ mod tests {
         assert_eq!(as_f64(&at(&point, 1)), 3.5);
     }
 
+    #[cfg(feature = "rhai")]
     #[tokio::test(flavor = "multi_thread")]
     async fn resultat_chaine_refuse_en_bad_response() {
         set_name();
@@ -1154,6 +1199,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "rhai")]
     #[test]
     fn entrees_invalides_en_echec_de_script() {
         // Sans requête réseau : le client pointe le port 127.0.0.1:1, toute partie échouerait
@@ -1196,8 +1242,11 @@ mod tests {
                 "truncated": true
             })
         );
-        let map: Map = (&r).into();
-        assert_eq!(map.len(), 2, "series et truncated");
+        #[cfg(feature = "rhai")]
+        {
+            let map: Map = (&r).into();
+            assert_eq!(map.len(), 2, "series et truncated");
+        }
     }
 
     // ══════════════════════════════════════════════════════════════════════
@@ -1228,14 +1277,33 @@ mod tests {
             .query_range("rate(x[5m])", T0, T0 + 60_000, Some(Duration::from_secs(60)))
             .await
             .expect("PrometheusClient::query_range nominal");
-        let script = metrics_engine(prometheus_module(client_on(server.port())))
-            .eval::<Dynamic>("metrics::query_range(\"rate(x[5m])\", 1700000000000, 1700000060000, \"1m\")")
-            .expect("module de script nominal");
+        // Verrou noyau (issue #78) : sans `rhai`, la même lecture par le client Rust rend la même
+        // forme normalisée sérialisée (le volet script ci-dessous garde la comparaison en map).
         assert_eq!(
-            Dynamic::from(Map::from(&rust)).to_string(),
-            script.to_string(),
-            "le SeriesResult Rust égale la conversion en map du résultat de script"
+            serde_json::to_value(&rust).expect("SeriesResult est sérialisable"),
+            json!({
+                "series": [
+                    { "labels": { "instance": "a" },
+                      "points": [[T0, 1.0], [T0 + 60_000, 2.0]] },
+                    { "labels": { "instance": "b" },
+                      "points": [[T0, 3.0], [T0 + 60_000, 4.0]] }
+                ],
+                "truncated": false
+            })
         );
+        #[cfg(feature = "rhai")]
+        {
+            let script = metrics_engine(prometheus_module(client_on(server.port())))
+                .eval::<Dynamic>(
+                    "metrics::query_range(\"rate(x[5m])\", 1700000000000, 1700000060000, \"1m\")",
+                )
+                .expect("module de script nominal");
+            assert_eq!(
+                Dynamic::from(Map::from(&rust)).to_string(),
+                script.to_string(),
+                "le SeriesResult Rust égale la conversion en map du résultat de script"
+            );
+        }
     }
 
     // ══════════════════════════════════════════════════════════════════════
