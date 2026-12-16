@@ -73,11 +73,12 @@ password = []
 # exact integer arithmetic with no Kubernetes crate. The `core` registrar and module expose them
 # when `rhai` is on too; this feature does not imply `rhai`.
 quantity = []
-# reqwest-based RestClient (src/http.rs) + schemars-derived config types. Like K8sGeneric above,
-# RestClient stores its headers as a rhai::Map internally rather than wrapping a plain-Rust type,
-# so it isn't independently rhai-optional either. RestClientMock (src/http_mock.rs) is a Rhai-only
-# test double on top of it.
-http = ["dep:reqwest", "dep:schemars", "rt", "rhai", "dep:rustls-pki-types"]
+# reqwest-based RestClient (src/http.rs) + schemars-derived config types. The Rust core
+# (RestClient — headers held by a plain BTreeMap — and the http_*/body_*/json_*/obj_* faces)
+# stands under `http` alone (issue #78): the Rhai face (`rhai_*` methods, headers_get /
+# headers_has, http_get_yaml, the script json_subset/json_equal glue, http_rhai_register /
+# http_module) and RestClientMock (src/http_mock.rs) additionally need `rhai`.
+http = ["dep:reqwest", "dep:schemars", "rt", "dep:rustls-pki-types"]
 # openssl-backed key generation (src/key.rs) + argon2/bcrypt password hashing (src/hashes.rs),
 # used unconditionally by the "always" Handlebars helpers (argon_hash/bcrypt_hash/gen_private_key)
 # when "hbs" is on. The Rhai bindings in both modules additionally need "rhai".

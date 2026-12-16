@@ -16,7 +16,7 @@
 //! | `rhai` | ✅ | `engine::Script` engine + every other module's Rhai bindings |
 //! | `hbs` | ✅ | `hbs::HandleBars` engine |
 //! | `hbs-scripting` | ✅ | `register_helper_dir` / `rhai_register_helper_dir` (`handlebars/script_helper`). Implies `hbs` + `rhai`. Keep it separate because `script_helper` pulls `smartstring` which breaks `String + &String` in some graphs (see `hbs` docs) |
-//! | `http` | ✅ | `http::RestClient` (reqwest, async Rust GET `RestClient::http_get_async`) + `http_mock::RestClientMock`. Implies `rhai` |
+//! | `http` | ✅ | `http::RestClient` (reqwest, async Rust GET `RestClient::http_get_async`) — Rust core under `http` alone; the Rhai face (`rhai_*` methods, `http_rhai_register`/`http_module`, `headers_get`/`headers_has`, `http_get_yaml`) + `http_mock::RestClientMock` need `rhai` too |
 //! | `crypto` | ✅ | `argon_hash` / `bcrypt_hash` / `gen_private_key` helpers (Handlebars). In Rhai: the `Argon` type via `new_argon` with its `.hash` method, plus `bcrypt_hash` / `gen_private_key` |
 //! | `k8s` | ❌ | Generic K8s handlers (`k8s::K8sGeneric`, `k8s::K8sObject`, …) + mocks. Implies `rhai` |
 //! | `oci` | ❌ | `oci::Registry` + OCI mock. Implies `rhai` |
@@ -545,9 +545,10 @@ pub mod feeds_mock;
 /// HTTP client ([`http::RestClient`]). Rust callers also get the async GET
 /// [`http::RestClient::http_get_async`].
 pub mod http;
-#[cfg(feature = "http")]
-#[cfg_attr(docsrs, doc(cfg(feature = "http")))]
-/// Mock HTTP client for tests ([`http_mock::RestClientMock`]).
+#[cfg(all(feature = "http", feature = "rhai"))]
+#[cfg_attr(docsrs, doc(cfg(all(feature = "http", feature = "rhai"))))]
+/// Mock HTTP client for tests ([`http_mock::RestClientMock`]). Needs `http` AND `rhai` —
+/// a Rhai-only test double; the Rust core of `http` stands alone under `http` only.
 pub mod http_mock;
 
 #[cfg(feature = "oci")]
