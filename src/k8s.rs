@@ -2435,38 +2435,6 @@ macro_rules! register_k8s_raw {
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use tracing_subscriber::layer::SubscriberExt as _;
-
-    // Capture de warn partagée (patron ./hbs.rs `warn_tests`, repris des tests
-    // clos de k8s.sdd) : couche qui enregistre le seul champ `message` des events,
-    // subscriber confiné au fil courant par `tracing::subscriber::with_default`
-    // (jamais `set_global_default`).
-    #[derive(Clone)]
-    struct WarnSink(Arc<std::sync::Mutex<Vec<String>>>);
-
-    struct WarnMsg(Vec<String>);
-    impl tracing::field::Visit for WarnMsg {
-        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-            if field.name() == "message" {
-                self.0.push(format!("{value:?}"));
-            }
-        }
-    }
-
-    impl<S: tracing::Subscriber> tracing_subscriber::layer::Layer<S> for WarnSink {
-        fn on_event(&self, event: &tracing::Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
-            let mut v = WarnMsg(Vec::new());
-            event.record(&mut v);
-            self.0.lock().unwrap().extend(v.0);
-        }
-    }
-
-    /// Subscriber de capture + journal des messages (à vider après `with_default`).
-    fn warn_capture() -> (impl tracing::Subscriber, Arc<std::sync::Mutex<Vec<String>>>) {
-        let sink: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
-        let sub = tracing_subscriber::registry::Registry::default().with(WarnSink(Arc::clone(&sink)));
-        (sub, sink)
-    }
 
     #[test]
     fn discovery_excludes_aggregated_keeps_local_apiservices() {
@@ -4268,14 +4236,14 @@ mod tests {
             // `update_cache` sur le pont jouable (worker multi-thread) : discovery
             // rate → warn famille E_DISCOVERY_WARN « keeping old cache », AUCUNE
             // panic, CACHE jamais écrit.
-            let (warn_sub, captured) = warn_capture();
-            rt.block_on(rt.spawn(async move {
-                tracing::subscriber::with_default(warn_sub, || {
-                    update_cache();
-                });
-            }))
-            .unwrap();
-            let warns = captured.lock().unwrap().clone();
+            // Capture confinée au fil DANS la tâche spawn (`crate::test_capture`,
+            // `src/test_capture.sdd`) : les évènements reviennent par le JoinHandle.
+            let warns = rt
+                .block_on(rt.spawn(async move {
+                    let ((), events) = crate::test_capture::capture_events(update_cache);
+                    crate::test_capture::messages(&events)
+                }))
+                .unwrap();
             assert!(
                 warns
                     .iter()
@@ -4447,17 +4415,19 @@ mod tests {
             // Le pont de `build_client` exige un worker multi-thread (le runtime
             // temporaire de `rt::block_on` est `current_thread` et le refuserait) :
             // la phase 0 se joue donc sur le worker, comme la phase 1.
-            let (warn_sub, captured) = warn_capture();
-            let disco = rt
+            // Capture confinée au fil DANS la tâche spawn (`crate::test_capture`,
+            // `src/test_capture.sdd`) : le résultat de discovery et les évènements
+            // reviennent par le JoinHandle.
+            let (disco, events) = rt
                 .block_on(rt.spawn(async move {
-                    tracing::subscriber::with_default(warn_sub, || {
+                    crate::test_capture::capture_events(|| {
                         crate::rt::block_on(async_populate_cache())
                             .expect("le pont sert sur le worker")
                             .expect("la discovery réussit SANS exclusions malgré le listage raté")
                     })
                 }))
                 .unwrap();
-            let warns = captured.lock().unwrap().clone();
+            let warns = crate::test_capture::messages(&events);
             assert!(
                 warns
                     .iter()
@@ -5109,13 +5079,14 @@ mod tests {
         );
         // `update_k8s_crd_cache` présent et branché sur l'update_cache réel : sous
         // current_thread il joue la voie douce (warn du pont), sans panic ni CACHE.
-        let (sub, captured) = warn_capture();
-        tracing::subscriber::with_default(sub, || {
+        // Harnais partagé `crate::test_capture` (`src/test_capture.sdd`) : capture confinée
+        // au fil courant, assertions inchangées.
+        let ((), events) = crate::test_capture::capture_events(|| {
             engine
                 .eval_with_scope::<()>(&mut scope, "update_k8s_crd_cache();")
                 .expect("update_k8s_crd_cache est enregistré : le script passe");
         });
-        let warns = captured.lock().unwrap().clone();
+        let warns = crate::test_capture::messages(&events);
         assert!(
             warns
                 .iter()
@@ -5858,40 +5829,12 @@ mod tests {
 }
 
 /// Verrou du warn d'échec du pont de [`update_cache`] (k8s.sdd `Must`, décision du
-/// développeur principal 2026-10-10) : le `.ok()` muet devient voie douce tracée. Le
-/// captureur reprend le précédent `to_decimal` de ./hbs.rs (`warn_tests`) : couche de
-/// capture du seul champ `message`, subscriber confiné au fil courant par
-/// `tracing::subscriber::with_default` (thread-local), jamais `set_global_default`.
+/// développeur principal 2026-10-10) : le `.ok()` muet devient voie douce tracée. La
+/// capture passe par le harnais partagé `crate::test_capture` (confiné au fil courant,
+/// `src/test_capture.sdd`) — insensible aux warns des autres fils.
 #[cfg(test)]
 mod warn_tests {
     use super::update_cache;
-    use std::sync::{Arc, Mutex};
-    use tracing::field::{Field, Visit};
-    use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
-
-    /// Couche de capture minimale : ne retient que le texte formaté du champ `message` de
-    /// chaque événement — le strict nécessaire pour assertionner le texte et le nombre du
-    /// warn du contrat.
-    struct MessageCapture(Arc<Mutex<Vec<String>>>);
-
-    impl<S: tracing::Subscriber> Layer<S> for MessageCapture {
-        fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
-            let mut visitor = MessageOnly(Vec::new());
-            event.record(&mut visitor);
-            self.0.lock().unwrap().extend(visitor.0);
-        }
-    }
-
-    /// Ne visite que `message` : le warn du contrat n'a que ce champ.
-    struct MessageOnly(Vec<String>);
-
-    impl Visit for MessageOnly {
-        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-            if field.name() == "message" {
-                self.0.push(format!("{value:?}"));
-            }
-        }
-    }
 
     /// Scenario (k8s.sdd `Must`, amendé 2026-10-10) : appel de `update_cache` sur runtime
     /// `current_thread` — le pont `rt::block_on` refuse sans polliner le futur → UN warn de
@@ -5901,13 +5844,10 @@ mod warn_tests {
     /// `populate_cache`) : l'absence de panic EST la preuve observable de l'intégrité.
     #[tokio::test(flavor = "current_thread")]
     async fn update_cache_bridge_failure_emits_one_family_warn_and_keeps_cache() {
-        let captured: Arc<Mutex<Vec<String>>> = Arc::default();
-        let subscriber =
-            tracing_subscriber::registry::Registry::default().with(MessageCapture(Arc::clone(&captured)));
-        tracing::subscriber::with_default(subscriber, || {
+        let ((), events) = crate::test_capture::capture_events(|| {
             update_cache(); // rend unité ; toute panique ferait échouer le test.
         });
-        let warns = captured.lock().unwrap().clone();
+        let warns = crate::test_capture::messages(&events);
         assert_eq!(
             warns.len(),
             1,

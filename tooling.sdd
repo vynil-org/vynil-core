@@ -325,11 +325,11 @@ Tasks:
     l'agent `validator` et ./.github/workflows/test.yml ; reprendre aussi la description de la porte `diag`
     (« graphe `k8s`+`rt`+`rhai` impliqué » devient « graphe `kube`+`rt`, sans `rhai` »). Jumelle de ./src/diag.sdd,
     de ./vyvil-core.sdd et de ./.github/workflows/workflows.sdd, cochée dans le même commit.
+  [ ] Ajouter ./clippy.toml (issue #80) : `disallowed-methods` sur `with_default`, `set_default` et
+    `set_global_default` de `tracing::subscriber` et `tracing::dispatcher`, avec pour raison le renvoi à
+    @crate::test_capture. La seule exemption est dans ./src/test_capture.rs. Se coche après les migrations.
 
 Done when:
   `cargo clippy --all-targets -- -D warnings` et `cargo clippy --all-features --all-targets
     -- -D warnings` trient sans warning, comme chaque entrée de la matrice de features, et
     `cargo +nightly fmt -- --check` passe.
-  [ ] Ajouter ./clippy.toml (issue #80) : `disallowed-methods` sur `with_default`, `set_default` et
-    `set_global_default` de `tracing::subscriber` et `tracing::dispatcher`, avec pour raison le renvoi à
-    @crate::test_capture. La seule exemption est dans ./src/test_capture.rs. Se coche après les migrations.
