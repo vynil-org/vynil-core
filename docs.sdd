@@ -280,7 +280,7 @@ Tasks:
   [x] Suivre `0.11.0` (issue #81) : extraits `vynil-core = "0.11"` de ./README.md ; dans les pages de
     ./docs/, ce qui décrit `Unreachable` et `BadResponse` de `diag`.
   [x] Documenter `k8s_module_with` et `K8sContext` (issue #79) dans la section `k8s` de ./docs/rhai_helpers.md.
-  [ ] Issue #78 : ./README.md et ./docs/ disent que `http`, `prometheus`, `loki` et `feeds` n'impliquent
+  [x] Issue #78 : ./README.md et ./docs/ disent que `http`, `prometheus`, `loki` et `feeds` n'impliquent
     plus `rhai`, et que la face script le demande.
 
 Done when:

@@ -59,6 +59,11 @@ cargo test --no-default-features --features prometheus
 cargo test --no-default-features --features loki
 cargo test --no-default-features --features diag
 cargo test --no-default-features --features diag,rhai
+cargo test --no-default-features --features http
+cargo test --no-default-features --features http,rhai
+cargo test --no-default-features --features feeds,rhai
+cargo test --no-default-features --features prometheus,rhai
+cargo test --no-default-features --features loki,rhai
 cargo clippy --all-targets -- -D warnings
 cargo clippy --no-default-features --features k8s --all-targets -- -D warnings
 cargo clippy --no-default-features --features oci --all-targets -- -D warnings
@@ -77,6 +82,11 @@ cargo clippy --no-default-features --features prometheus --all-targets -- -D war
 cargo clippy --no-default-features --features loki --all-targets -- -D warnings
 cargo clippy --no-default-features --features diag --all-targets -- -D warnings
 cargo clippy --no-default-features --features diag,rhai --all-targets -- -D warnings
+cargo clippy --no-default-features --features http --all-targets -- -D warnings
+cargo clippy --no-default-features --features http,rhai --all-targets -- -D warnings
+cargo clippy --no-default-features --features feeds,rhai --all-targets -- -D warnings
+cargo clippy --no-default-features --features prometheus,rhai --all-targets -- -D warnings
+cargo clippy --no-default-features --features loki,rhai --all-targets -- -D warnings
 cargo clippy --all-features --all-targets -- -D warnings
 cargo hack check --each-feature --no-dev-deps
 cargo hack clippy --each-feature --no-dev-deps -- -D warnings
@@ -97,7 +107,7 @@ RUSTDOCFLAGS="-D warnings" cargo hack doc --each-feature --no-dev-deps --no-deps
   nommé à cette seule règle ; elle ne remplace pas ces combinaisons, qui restent en plus
   (voir `tooling.sdd`).
 - Les deux runs sans `rhai` (`--no-default-features` seul et `--features hbs` seul) ne sont pas
-  redondants avec la matrice : `k8s`/`oci`/`s3`/`http` impliquent `rhai`. Les portes étroites ne
+  redondants avec la matrice : `k8s`/`oci`/`s3` impliquent `rhai`, et `http` seul se compile sans. Les portes étroites ne
   sont pas exclusives : le seam de la racine s'exécute aussi sous `hbs`, `crypto` et `hbs,crypto`
   (mesuré) ; chacune est nommée pour le verrou qu'elle est seule à jouer, pas pour une exclusivité
   qu'elle n'a pas (voir `tooling.sdd`).

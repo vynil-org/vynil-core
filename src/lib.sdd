@@ -197,7 +197,7 @@ Must not:
   Re-contractualiser le harnais `[lints]` ni le mécanisme d'exemption `cfg(test)` —
     ./tooling.sdd les détient.
   Encoder un gate croisé `cfg(all(feature = ...))` dans une déclaration de module, de
-    variante ou de fonction : les implications `k8s`/`oci`/`s3`/`http` ⇒ `rhai` sont portées par
+    variante ou de fonction : les implications `k8s`/`oci`/`s3` ⇒ `rhai` sont portées par
     ../Cargo.toml seul. Seule exception de déclaration : `pub mod diag_mock;` sous
     `cfg(all(feature = "diag", feature = "rhai"))`, car `diag` n'implique pas `rhai`. Le doctest « Quick start » de la doc de crate est la seule occurrence
     admise d'un gate croisé `all(...)` porté par la racine elle-même. Ce gate s'exprime par un
@@ -428,7 +428,7 @@ Tasks:
     `References` à la clôture. Cochée dans le même commit que ./diag.sdd.
   [x] Déclarer `#[cfg(test)] mod test_capture;` dans ./lib.rs (issue #80). Jumelle de « Créer
     ./test_capture.rs » de ./test_capture.sdd.
-  [ ] Issue #78 : gates des mocks `http_mock`, `prometheus_mock`, `loki_mock`, `feeds_mock` sur leur feature ET
+  [x] Issue #78 : gates des mocks `http_mock`, `prometheus_mock`, `loki_mock`, `feeds_mock` sur leur feature ET
     `rhai`, table de doc des features de ./lib.rs à jour.
 
 Scenario: error_chain remonte la source de l'extérieur vers la racine

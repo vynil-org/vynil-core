@@ -171,7 +171,7 @@ Must:
   Exposer la feature `metadata` (issue vynil-org/vynil-core#22) : `metadata = ["rhai",
     "rhai/metadata"]`, hors `default`, qui active l'introspection Rhai (`gen_fn_signatures`,
     `gen_fn_metadata_to_json`, commentaires des fonctions de script). Elle implique `rhai`
-    comme `k8s`/`oci`/`s3`/`http` : seule, elle n'a pas de sens. Aucune porte nommée de plus dans
+    comme `k8s`/`oci`/`s3` : seule, elle n'a pas de sens. Aucune porte nommée de plus dans
     la batterie : `cargo hack --each-feature` la compile et la lint, `--all-features` joue les
     verrous qu'elle porte (décision de cette spec ; ./tooling.sdd n'en change pas).
   Exposer les features des clients de protocole (issues #56 et #57), hors `default`, chacune commentée
@@ -554,7 +554,7 @@ Tasks:
     `Unreachable { cause }`, `BadResponse { status, message }` et `#[non_exhaustive]` sur `DiagError`.
   [x] Compléter l'entrée `0.11.0` de ../CHANGELOG.md (issue #79) : `K8sContext`, `k8s_module_with`, et le champ
     privé de `K8sGeneric` (plus de littéral hors crate).
-  [ ] Découpler `http`, `query_client`, `prometheus`, `loki`, `feeds` de `rhai` (issue #78) : ../Cargo.toml,
+  [x] Découpler `http`, `query_client`, `prometheus`, `loki`, `feeds` de `rhai` (issue #78) : ../Cargo.toml,
     ../CHANGELOG.md (cassant pour `default-features = false` sans `rhai`), ../AGENTS.md et
     ../.opencode/agents/validator.md (portes `http`, `http,rhai`, `feeds,rhai`, `prometheus,rhai`, `loki,rhai`).
 

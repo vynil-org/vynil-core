@@ -33,7 +33,8 @@ Must:
     `cargo tree -i rhai` ne trouve pas `rhai` ; n'existent que sous `prometheus` + `rhai` : `prometheus_module`, les conversions `to_rhai_map` et tout ./prometheus_mock.rs. Avec `rhai`,
     chemins, signatures et comportement sont inchangés.
   N'exister que sous la feature `prometheus` (`prometheus = ["query_client"]`, qui implique donc
-    `http` et `rt`, pas `rhai` ; hors `default`), avec @cfg_attr docsrs, les deux modules publics.
+    `http` et `rt`, pas `rhai` ; hors `default`), avec @cfg_attr docsrs, les deux modules publics
+    (`prometheus_mock` sous `prometheus` + `rhai` seulement).
   Exposer deux fonctions de script, par un module d'hôte et lui seul (AUCUN enregistreur global
     `prometheus_rhai_register` : un client est lié à une instance configurée, sans type de handle
     côté script ; exception motivée à la règle des jumeaux de ../vyvil-core.sdd) :
@@ -76,7 +77,8 @@ Exposes:
     `new(client)`, `async fn query(&self, expr, time_ms: i64)` et `async fn query_range(&self, expr, start_ms,
     end_ms: i64, step: Option<Duration>)` (`None` = pas automatique) rendant @crate::prometheus::SeriesResult ;
     plage inversée → @variant-Error::Other sans requête ; ne tourne pas sous `current_thread` (erreur explicite).
-  @crate::prometheus::prometheus_module — `#[must_use] pub fn(client: QueryClient) -> @rhai::Module`.
+  @crate::prometheus::prometheus_module — `#[must_use] pub fn(client: QueryClient) -> @rhai::Module` (`prometheus` + `rhai`,
+    comme le mock ci-dessous).
   @crate::prometheus::SeriesResult — `pub struct { series: Vec<Series>, truncated: bool }`
     (`Series { labels, points }`), convertible en @rhai::Map et sérialisable : forme normalisée pour les
     consommateurs Rust.
@@ -128,7 +130,7 @@ Tasks:
     `Must` à la clôture. Clos (synthèse validator verte, 2026-11-20) ; les contrôles d'entrée (plage inversée)
     existent côté face Rhai (messages sans préfixe, verrouillés par les tests existants) ET dans
     `query_range_sync` (`Error::Other`) : duplication voulue, un test aligne à terme les deux messages.
-  [ ] Découpler de `rhai` (issue #78) selon le premier `Must` : tests d'abord, les tests de script gatés
+  [x] Découpler de `rhai` (issue #78) selon le premier `Must` : tests d'abord, les tests de script gatés
     sur `rhai`, le noyau testé sans lui. Jumelles : ../vyvil-core.sdd, ./lib.sdd, ../tooling.sdd.
 
 Scenario: requête instantanée et requête de plage nominales

@@ -166,7 +166,7 @@ Tasks:
     rendu en erreur explicite. Clos (synthèse validator verte, 2026-11-20) : `run_blocking` est gated
     `#[cfg(any(feature = "prometheus", feature = "loki"))]` (le noyau seul n'a aucun appelant, et un `allow`
     est proscrit par le harnais) ; un troisième client l'étendra.
-  [ ] Découpler de `rhai` (issue #78) selon le premier `Must` : tests d'abord, les tests de script gatés
+  [x] Découpler de `rhai` (issue #78) selon le premier `Must` : tests d'abord, les tests de script gatés
     sur `rhai`, le noyau testé sans lui. Jumelles : ../vyvil-core.sdd, ./lib.sdd, ../tooling.sdd.
 
 Scenario: plage dépassant le plafond de points

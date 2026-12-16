@@ -328,7 +328,7 @@ Tasks:
   [x] Ajouter ./clippy.toml (issue #80) : `disallowed-methods` sur `with_default`, `set_default` et
     `set_global_default` de `tracing::subscriber` et `tracing::dispatcher`, avec pour raison le renvoi à
     @crate::test_capture. La seule exemption est dans ./src/test_capture.rs. Se coche après les migrations.
-  [ ] Issue #78 : portes `http`, `http,rhai`, `feeds,rhai`, `prometheus,rhai`, `loki,rhai` (test et clippy) dans
+  [x] Issue #78 : portes `http`, `http,rhai`, `feeds,rhai`, `prometheus,rhai`, `loki,rhai` (test et clippy) dans
     le lockstep de la batterie. Jumelle de ./.github/workflows/workflows.sdd.
 
 Done when:

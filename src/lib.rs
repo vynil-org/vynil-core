@@ -1510,8 +1510,7 @@ mod tests {
 
     // ── Seam « surface compilable sans aucune feature » + « RawHTTP et UnsupportedMethod
     // survivent sans la feature http » : compilé et exécuté uniquement par un run
-    // `cargo test --no-default-features` (k8s/oci/s3/http impliquent rhai, donc tout build
-    // sans rhai est aussi sans http). ──
+    // `cargo test --no-default-features`, donc aussi sans http. ──
     #[cfg(not(feature = "rhai"))]
     mod surface_without_features {
         #[test]

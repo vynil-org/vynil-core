@@ -43,7 +43,7 @@ crate's blocking native calls (`sleep`, network waits) interruptable per thread,
 | `rhai` | on | The Rhai scripting engine (`Script`) and every other module's Rhai bindings | `rhai` |
 | `hbs` | on | The Handlebars templating engine (`HandleBars`) | `handlebars`, `handlebars_misc_helpers`, `jmespath`, `toml` |
 | `hbs-scripting` | on | `register_helper_dir`/`rhai_register_helper_dir` (loading `*.rhai` files as Handlebars script helpers). Implies `hbs` and `rhai`. Split out because Handlebars's `script_helper` feature drags in its own `rhai` -> `smartstring`, whose orphan trait impl breaks `String + &String` resolution anywhere else in the build graph (e.g. `async-graphql`'s `export_sdl.rs`, see [bodil/smartstring#7](https://github.com/bodil/smartstring/issues/7)) — disable it to keep `hbs` free of `rhai`/`smartstring` entirely | `handlebars/script_helper` |
-| `http` | on | `RestClient` (reqwest) + its mock. Implies `rhai` — `RestClient` stores its headers as a Rhai `Map` internally | `reqwest`, `schemars`, `tokio`, `rhai` |
+| `http` | on | `RestClient` (reqwest). Its Rhai face and its mock need `rhai` too | `reqwest`, `schemars`, `tokio` |
 | `crypto` | on | `argon_hash`/`bcrypt_hash`/`gen_private_key` (Handlebars "always" helpers) and the matching Rhai bindings | `openssl`, `argon2`, `bcrypt` |
 | `k8s` | off | generic K8s handlers + their mocks. Implies `rhai` — `K8sGeneric` is a Rhai-facing API throughout | `kube`, `k8s-openapi`, `futures`, `tokio`, `rhai` |
 | `oci` | off | `Registry` + OCI mock. Implies `rhai`, same reasoning as `k8s` | `oci-client`, `tokio`, `rhai` |
@@ -54,14 +54,14 @@ crate's blocking native calls (`sleep`, network waits) interruptable per thread,
 | `quantity` | off | Kubernetes `Quantity` parser: `cpu_millis_of` / `memory_bytes_of` (exact integer arithmetic). Their Rhai glue is in the `core` module and exists only when `rhai` is on too | — |
 | `metadata` | off | Rhai introspection metadata: `///` comments + parameter names on registered script functions, consumed by `gen_fn_signatures`/`gen_fn_metadata_to_json`. Implies `rhai` — metadata alone has no engine to register on. Pure metadata: registrations behave identically without it | `rhai/metadata` |
 | `rt` | off | Async → sync bridge `rt::block_on` for consumers calling async code from synchronous Rhai natives (public; `http`, `oci`, `s3` and `k8s` depend on it). Does not imply `rhai` | `tokio` |
-| `feeds` | off | RSS/Atom feed reader — stateless `feed_read` and cursor-based `feed_poll`, plus their mock. Implies `http`, `rt` and `rhai` | `feed-rs` |
-| `prometheus` | off | Read connector for Prometheus-compatible APIs (Prometheus, Mimir, Thanos, VictoriaMetrics): a host module — the host configures the client, the script only queries. Implies `rhai` through the internal `query_client` kernel | — |
-| `loki` | off | Read connector for Loki: same host-module principle as `prometheus`, no shared code with it (the two features stay independent). Implies `rhai` through the internal `query_client` kernel | — |
+| `feeds` | off | RSS/Atom feed reader — stateless `feed_read` and cursor-based `feed_poll`, plus their mock. Implies `http` and `rt`; the Rhai module and the mock need `rhai` too | `feed-rs` |
+| `prometheus` | off | Read connector for Prometheus-compatible APIs (Prometheus, Mimir, Thanos, VictoriaMetrics): a host module — the host configures the client, the script only queries. Implies the internal `query_client` kernel; the host module and the mock need `rhai` too | — |
+| `loki` | off | Read connector for Loki: same host-module principle as `prometheus`, no shared code with it (the two features stay independent). Implies the internal `query_client` kernel; the host module and the mock need `rhai` too | — |
 | `diag` | off | Read client for the vynil instances diagnostic API (aggregated API server, `GET` only): a host module — **the host provides the identity, the script queries** — plus its mock. Implies `rt`; the host module and the mock need `rhai` too — the Rust core does not | `http-body-util`, `secrecy` |
 
 `query_client` is a cargo feature that exists in `Cargo.toml` but is **internal**: it is the shared
 read kernel (host-configured client, bounded streaming reads, typed errors) that `prometheus` and
-`loki` are built on — `query_client = ["http", "rt", "rhai"]`. A consumer activates one of the two
+`loki` are built on — `query_client = ["http", "rt"]`. A consumer activates one of the two
 connectors, which implies it; never it alone.
 
 ```toml

@@ -29,7 +29,8 @@ Must:
     `cargo tree -i rhai` ne trouve pas `rhai` ; n'existent que sous `loki` + `rhai` : `loki_module`, les conversions `to_rhai_map` et tout ./loki_mock.rs. Avec `rhai`,
     chemins, signatures et comportement sont inchangés.
   N'exister que sous la feature `loki` (`loki = ["query_client"]`, qui implique `http` et `rt`, pas
-    `rhai` ; hors `default`), avec @cfg_attr docsrs, les deux modules publics.
+    `rhai` ; hors `default`), avec @cfg_attr docsrs, les deux modules publics
+    (`loki_mock` sous `loki` + `rhai` seulement).
   Exposer une fonction de script `query_range(expr, start, end, limit, direction)` par un module
     d'hôte et lui seul (pas d'enregistreur global, motif de ./prometheus.sdd). `start` et `end` : un
     `i64` en ms UTC ou un @crate::chrono::DateTimeHandler ; `limit` : entier positif, plafonné par le
@@ -65,7 +66,8 @@ Exposes:
     @crate::loki::Direction — `Forward` / `Backward`, `as_str` (`"forward"` / `"backward"`) ; `limit` plafonné
     par `max_lines`, `limit == 0` ou plage inversée → @variant-Error::Other sans requête ; ne tourne pas sous
     `current_thread` (erreur explicite).
-  @crate::loki::loki_module — `#[must_use] pub fn(client: QueryClient) -> @rhai::Module`.
+  @crate::loki::loki_module — `#[must_use] pub fn(client: QueryClient) -> @rhai::Module` (`loki` + `rhai`,
+    comme le mock ci-dessous).
   @crate::loki::LogsResult — `pub struct { streams: Vec<LogStream>, truncated: bool }`
     (`LogStream { labels, lines }`), forme normalisée pour les consommateurs Rust.
   @crate::loki_mock::loki_mock_module — `pub fn(fixtures: Vec<LokiFixture>) -> @rhai::Module`.
@@ -108,7 +110,7 @@ Tasks:
     Tests d'abord depuis les Scenario « LokiClient » ci-dessous. Reprendre `Purpose`, `Exposes` et `Must`
     à la clôture. Clos (synthèse validator verte, 2026-11-20) ; même duplication voulue des contrôles
     d'entrée que ./prometheus.sdd.
-  [ ] Découpler de `rhai` (issue #78) selon le premier `Must` : tests d'abord, les tests de script gatés
+  [x] Découpler de `rhai` (issue #78) selon le premier `Must` : tests d'abord, les tests de script gatés
     sur `rhai`, le noyau testé sans lui. Jumelles : ../vyvil-core.sdd, ./lib.sdd, ../tooling.sdd.
 
 Scenario: requête de plage nominale
