@@ -1,0 +1,12 @@
+# Harnais qualité (tooling.sdd, issue vynil-org/vynil-core#80) : la pose directe d'un
+# subscriber `tracing` est interdite, tests comme production — les captures de test
+# passent par le harnais partagé `crate::test_capture` (src/test_capture.rs), seule
+# exemption `#[allow(clippy::disallowed_methods)]` de la crate.
+disallowed-methods = [
+    { path = "tracing::subscriber::with_default", reason = "pose directe interdite (tooling.sdd) : la capture passe par crate::test_capture::capture_events (src/test_capture.rs, issue #80)" },
+    { path = "tracing::subscriber::set_default", reason = "pose directe interdite (tooling.sdd) : la capture passe par crate::test_capture::capture_events (src/test_capture.rs, issue #80)" },
+    { path = "tracing::subscriber::set_global_default", reason = "pose directe interdite (tooling.sdd) : la capture passe par crate::test_capture::capture_events (src/test_capture.rs, issue #80)" },
+    { path = "tracing::dispatcher::with_default", reason = "pose directe interdite (tooling.sdd) : la capture passe par crate::test_capture::capture_events (src/test_capture.rs, issue #80)" },
+    { path = "tracing::dispatcher::set_default", reason = "pose directe interdite (tooling.sdd) : la capture passe par crate::test_capture::capture_events (src/test_capture.rs, issue #80)" },
+    { path = "tracing::dispatcher::set_global_default", reason = "pose directe interdite (tooling.sdd) : la capture passe par crate::test_capture::capture_events (src/test_capture.rs, issue #80)" },
+]

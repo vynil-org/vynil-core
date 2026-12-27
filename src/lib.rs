@@ -594,6 +594,8 @@ pub use hbs::HandleBars;
 #[cfg_attr(docsrs, doc(cfg(feature = "k8s")))]
 pub use k8s::update_cache;
 
+#[cfg(test)] mod test_capture;
+
 #[cfg(test)]
 mod tests {
     use super::*;

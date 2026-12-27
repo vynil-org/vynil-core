@@ -1640,10 +1640,7 @@ mod tests {
     use std::{
         io::{Read, Write},
         net::TcpListener,
-        sync::{Arc, Mutex},
     };
-    use tracing::field::{Field, Visit};
-    use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
         matchers::{header, method, path},
@@ -2024,10 +2021,9 @@ mod tests {
     #[test]
     fn get_client_build_failure_warns_client_for_every_verb() {
         crate::set_client_name(|| "vynil-core-tests".to_string());
-        let captured: Arc<Mutex<Vec<String>>> = Arc::default();
-        let subscriber =
-            tracing_subscriber::registry::Registry::default().with(MessageCapture(Arc::clone(&captured)));
-        let result = tracing::subscriber::with_default(subscriber, || {
+        // Harnais partagé `crate::test_capture` (`src/test_capture.sdd`) : capture confinée
+        // au fil courant, assertions inchangées.
+        let (result, events) = crate::test_capture::capture_events(|| {
             let mut client = RestClient::new("http://127.0.0.1:1");
             client.set_server_ca("not-a-pem");
             client.http_delete("x")
@@ -2036,7 +2032,7 @@ mod tests {
             matches!(result, Err(crate::Error::ReqwestError(_))),
             "PEM invalide attendu enveloppé en Error::ReqwestError"
         );
-        let warns = captured.lock().unwrap();
+        let warns = crate::test_capture::messages(&events);
         assert!(
             warns.iter().any(|w| w.starts_with("CLIENT:")),
             "l'erreur de construction doit warn!(\"CLIENT: …\") dans get_client, pour tous les \
@@ -2879,29 +2875,6 @@ JI/2Ub72WWBi1OfE3agVbrU/sewOI4hlz7Sq5O1ccQ==
             }
         });
         addr
-    }
-
-    // Couche de capture minimale (même patron que le verrou des warns de `hbs.rs`) : ne retient
-    // que le texte formaté du champ `message`, confinée au fil du test par
-    // `tracing::subscriber::with_default`.
-    struct MessageCapture(Arc<Mutex<Vec<String>>>);
-
-    impl<S: tracing::Subscriber> Layer<S> for MessageCapture {
-        fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
-            let mut visitor = MessageOnly(Vec::new());
-            event.record(&mut visitor);
-            self.0.lock().unwrap().extend(visitor.0);
-        }
-    }
-
-    struct MessageOnly(Vec<String>);
-
-    impl Visit for MessageOnly {
-        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-            if field.name() == "message" {
-                self.0.push(format!("{value:?}"));
-            }
-        }
     }
 
     // ════════════════════════════════════════════════════════════════════════

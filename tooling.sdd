@@ -9,11 +9,15 @@ Purpose:
 
 Owns:
   ./rustfmt.toml
+  ./clippy.toml
 
 Can modify:
   ./Cargo.toml
 
 Must:
+  Interdire par ./clippy.toml (`disallowed-methods`) la pose directe d'un subscriber `tracing`
+    (`with_default`, `set_default`, `set_global_default`, faces `subscriber` et `dispatcher`), tests
+    comme production : les captures de test passent par ./src/test_capture.sdd (issue #80).
   Contenir dans `[lints.clippy]` la famille stricte : `unwrap_used`, `expect_used`, `panic`,
     `unreachable`, `dbg_macro`, `todo`, `unimplemented`, `print_stdout`, `print_stderr`,
     `arithmetic_side_effects`, plus les groupes `pedantic` et `cargo`.
@@ -321,6 +325,9 @@ Tasks:
     l'agent `validator` et ./.github/workflows/test.yml ; reprendre aussi la description de la porte `diag`
     (« graphe `k8s`+`rt`+`rhai` impliqué » devient « graphe `kube`+`rt`, sans `rhai` »). Jumelle de ./src/diag.sdd,
     de ./vyvil-core.sdd et de ./.github/workflows/workflows.sdd, cochée dans le même commit.
+  [x] Ajouter ./clippy.toml (issue #80) : `disallowed-methods` sur `with_default`, `set_default` et
+    `set_global_default` de `tracing::subscriber` et `tracing::dispatcher`, avec pour raison le renvoi à
+    @crate::test_capture. La seule exemption est dans ./src/test_capture.rs. Se coche après les migrations.
 
 Done when:
   `cargo clippy --all-targets -- -D warnings` et `cargo clippy --all-features --all-targets

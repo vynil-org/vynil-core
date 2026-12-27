@@ -770,13 +770,7 @@ mod tests {
     use crate::set_client_name;
     use httpmock::{MockServer, prelude::GET};
     use rhai::{Engine, Scope};
-    use std::{
-        io::Read as _,
-        net::TcpListener,
-        sync::{Arc, Mutex},
-    };
-    use tracing::field::{Field, Visit};
-    use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
+    use std::{io::Read as _, net::TcpListener};
 
     // ── Fixtures de flux en dur ────────────────────────────────────────────────
 
@@ -955,28 +949,6 @@ mod tests {
             .find(|(n, _)| n == k)
             .map(|(_, d)| d)
             .expect("la clé est présente dans la map")
-    }
-
-    // Couche de capture minimale (même patron que les verrous de warns de http.rs) : ne
-    // retient que le texte formaté du champ `message`, confinée au fil du test.
-    struct MessageCapture(Arc<Mutex<Vec<String>>>);
-
-    impl<S: tracing::Subscriber> Layer<S> for MessageCapture {
-        fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
-            let mut visitor = MessageOnly(Vec::new());
-            event.record(&mut visitor);
-            self.0.lock().unwrap().extend(visitor.0);
-        }
-    }
-
-    struct MessageOnly(Vec<String>);
-
-    impl Visit for MessageOnly {
-        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-            if field.name() == "message" {
-                self.0.push(format!("{value:?}"));
-            }
-        }
     }
 
     // ══════════════════════════════════════════════════════════════════════
@@ -1197,12 +1169,11 @@ mod tests {
             when.method(GET).path("/f.xml");
             then.status(200).body(atom_with_empty_entry());
         });
-        let captured: Arc<Mutex<Vec<String>>> = Arc::default();
-        let subscriber =
-            tracing_subscriber::registry::Registry::default().with(MessageCapture(Arc::clone(&captured)));
-        let out =
-            tracing::subscriber::with_default(subscriber, || feed_read(&url_on(&server, "f.xml"), None))
-                .expect("le flux valide est lu");
+        // Harnais partagé `crate::test_capture` (`src/test_capture.sdd`) : capture confinée
+        // au fil courant, assertions inchangées.
+        let (out, events) =
+            crate::test_capture::capture_events(|| feed_read(&url_on(&server, "f.xml"), None));
+        let out = out.expect("le flux valide est lu");
         assert_eq!(
             out.len(),
             2,
@@ -1211,7 +1182,7 @@ mod tests {
         assert_eq!(out.iter().map(|e| e.guid.as_str()).collect::<Vec<_>>(), vec![
             "g1", "g2"
         ]);
-        let warns = captured.lock().unwrap();
+        let warns = crate::test_capture::messages(&events);
         assert!(
             warns.iter().any(|w| w.contains("no guid")),
             "un warn est émis pour l'entrée écartée, capturé : {warns:?}"

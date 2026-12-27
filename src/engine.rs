@@ -993,56 +993,30 @@ impl Script {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
-    use tracing::field::{Field, Visit};
-    use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 
     fn make_script() -> Script {
         Script::new_bare(vec![])
     }
 
-    // ── Harnais de capture des faits `tracing` (même patron que le verrou de src/hbs.rs) ──
-    // Couche de capture minimale, confinée au fil courant via `with_default` (jamais
-    // `set_global_default`) : ne retient que le niveau et le texte formaté du champ
-    // `message`, pour assertionner texte, nombre ET niveau des `tracing` contractés par
-    // `engine.sdd` (erreurs `Compiling`/`Evaluating` de `add_code`, faces des `log_*`,
-    // bruit `START:`/`END:` des voies typées, `cannot convert` de `set_dynamic`).
-    struct MessageCapture(Arc<Mutex<Vec<(String, String)>>>);
-
-    impl<S: tracing::Subscriber> Layer<S> for MessageCapture {
-        fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
-            let mut visitor = MessageOnly(Vec::new());
-            event.record(&mut visitor);
-            let level = event.metadata().level().as_str().to_string();
-            self.0
-                .lock()
-                .unwrap()
-                .extend(visitor.0.into_iter().map(|message| (level.clone(), message)));
-        }
-    }
-
-    struct MessageOnly(Vec<String>);
-
-    impl Visit for MessageOnly {
-        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-            if field.name() == "message" {
-                self.0.push(format!("{value:?}"));
-            }
-        }
-    }
-
-    /// Évalue `run` sur `script` sous le subscriber de capture confiné au fil courant et
-    /// retourne sa sortie avec les couples (niveau, texte d'événement) capturés, dans
-    /// l'ordre d'émission.
+    // ── Harnais de capture des faits `tracing` (harnais partagé `crate::test_capture`,
+    // src/test_capture.sdd) ──
+    // Adaptation locale : le helper rend chaque évènement par champ (niveau, nom, valeur
+    // formatée par `Debug`), sans filtrage ; `capture_logs` restreint au champ `message`
+    // (comme l'ancien harnais) et rend les couples (niveau, texte d'événement) que
+    // assertionnent les tests de `engine.sdd` (erreurs `Compiling`/`Evaluating` de
+    // `add_code`, faces des `log_*`, bruit `START:`/`END:` des voies typées, `cannot
+    // convert` de `set_dynamic`).
     fn capture_logs<T>(
         script: &mut Script,
         run: impl FnOnce(&mut Script) -> T,
     ) -> (T, Vec<(String, String)>) {
-        let captured: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
-        let subscriber =
-            tracing_subscriber::registry::Registry::default().with(MessageCapture(Arc::clone(&captured)));
-        let out = tracing::subscriber::with_default(subscriber, || run(script));
-        (out, captured.lock().unwrap().clone())
+        let (out, events) = crate::test_capture::capture_events(|| run(script));
+        let logs = events
+            .iter()
+            .filter(|event| event.field == "message")
+            .map(|event| (event.level.as_str().to_string(), event.value.clone()))
+            .collect();
+        (out, logs)
     }
 
     // ── Fixture des shims d'import : un répertoire de résolution avec trois modules Rhai ──
