@@ -523,6 +523,29 @@ once at startup, *before* any script runs — these are `OnceLock`s, not part of
 Calling any `k8s` function before this wiring is done will panic (client-name/client lookups use
 `.expect(...)`).
 
+### A host-provided client (several identities or clusters)
+
+`k8s_module_with` builds the same module, same functions and same semantics, over a
+`kube::Client` the host hands over — one instance per identity or cluster, side by side:
+
+```rust
+use vynil_core::k8s::{K8sContext, k8s_module_with};
+
+let context = K8sContext::new(client)           // the only client this module ever uses
+    .with_labels(serde_json::json!({ "app": "demo" }))   // optional
+    .with_owner(owner_reference, "owner-namespace");     // optional
+script.engine.register_static_module("remote", k8s_module_with(context).into());
+```
+
+- The `kube::Client`, labels and owner providers above are never read: no fallback, and no need to
+  wire them. `vynil_core::set_client_name` is still required (field manager of `patch` / `apply`).
+- **No label and no owner reference by default**: a global owner would point at an object missing
+  on another cluster, and garbage collection would delete what was just created.
+- Each context has its own discovery cache, filled on first use. A discovery failure is a script
+  error (not a panic) and is retried on the next call. `remote::update_crd_cache()` refreshes it.
+- The Server-Side-Apply field manager stays `set_client_name`: it names the program, not the identity.
+- Rust side: `context.resource(name, ns)` and `context.raw()`.
+
 ### `DynamicObject`
 
 | Signature | Returns |
