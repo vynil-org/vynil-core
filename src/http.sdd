@@ -66,7 +66,7 @@ References:
 
 Must:
   Séparer noyau et face script (issue #78) : sous `http` seule, le noyau Rust compile, se teste et
-    `cargo tree -i rhai` ne trouve pas `rhai` ; n'existent que sous `http` + `rhai` : les méthodes `rhai_*`, `baseurl_rhai`/`headers_reset_rhai`/`add_header_rhai`, `headers_get`, les fonctions `json_subset`/`json_equal` de script, `http_get_yaml`, les enregistreurs et leurs modules, et tout ./http_mock.rs (déclaré par ./lib.rs). Avec `rhai`,
+    `cargo tree -i rhai` ne trouve pas `rhai` ; n'existent que sous `http` + `rhai` : les méthodes `rhai_*`, `baseurl_rhai`/`headers_reset_rhai`/`add_header_rhai`, `headers_get`, `headers_has`, les fonctions `json_subset`/`json_equal` de script, `http_get_yaml`, les enregistreurs et leurs modules, et tout ./http_mock.rs (déclaré par ./lib.rs). Avec `rhai`,
     chemins, signatures et comportement sont inchangés.
   Les en-têtes de @crate::http::RestClient sont portés par une `BTreeMap<String, String>` privée : même ordre
     d'envoi (clés triées) et même remplacement d'une clé reposée qu'avec l'ancienne @rhai::Map.

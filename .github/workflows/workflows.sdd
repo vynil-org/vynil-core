@@ -104,6 +104,11 @@ Must:
     `ignore` : une advisory corrigeable par `cargo update` n'y entre jamais ; celles corrigées en amont
     mais bloquées par une dépendance épinglée restent visibles (issue ouverte).
   Tenir `../dependabot.yml` (écosystèmes `cargo` et `github-actions`, hebdomadaire, groupe `kube-stack`).
+  Prouver dans le job `feature-matrix`, par `cargo tree -e normal`, que `rhai` est absent du graphe de
+    chacune des features `http`, `query_client`, `prometheus`, `loki`, `feeds` et `diag` prise seule
+    (`--no-default-features`, issues #70 et #78) : une porte qui compile ne le prouve pas. Un témoin
+    positif (`http,rhai`, où `rhai` doit apparaître) garde la mesure contre un filtre devenu muet ; un
+    échec de `cargo tree` fait échouer l'étape.
 
 Must not:
   Publier alors que les tests `--all-features` du job de publication ont échoué.
@@ -220,6 +225,9 @@ Tasks:
     ruleset est à mettre à jour côté dépôt par le développeur principal.
   [x] Issue #78 : les portes `http`, `http,rhai`, `feeds,rhai`, `prometheus,rhai`, `loki,rhai` dans
     ./.github/workflows/test.yml (matrice `test` et boucle `clippy`).
+  [x] Ajouter au job `feature-matrix` l'étape `rhai absent des graphes sans script` (relevé en revue de
+    #85). Jumelle de ../../vyvil-core.sdd (./AGENTS.md et agent `validator`) et de ../../tooling.sdd,
+    cochée dans le même commit.
 
 Scenario: PR sans approbation d'un autre owner
   Given une PR ouverte par l'un des deux owners, checks verts
@@ -247,6 +255,11 @@ Scenario: isolabilité de hbs préservée
     `handlebars/script_helper`, ni `rhai`, ni `smartstring` (issue #9 du dépôt)
   And le job `feature-matrix` ne tient que la compilation de `hbs` seul, il ne tranche pas cet
     invariant
+
+Scenario: rhai revient dans un graphe qui doit l'ignorer
+  Given une modification de dépendance qui tire `rhai` dans le graphe de `http` seule
+  When le job `feature-matrix` joue l'étape `cargo tree`
+  Then l'étape échoue en nommant la feature `http`
 
 Scenario: tag désaligné
   Given un tag `v0.8.0` est poussé alors que `Cargo.toml` porte la version `0.7.7`

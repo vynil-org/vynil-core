@@ -847,8 +847,8 @@ same fetch, parse, filter and cursor logic, bridged to sync.
 ## 17. Feature `prometheus` — host module (the host registers it)
 
 Read connector for Prometheus-compatible APIs (Prometheus, Mimir, Thanos, VictoriaMetrics),
-feature `prometheus` (off by default; `prometheus = ["query_client"]`, which implies `http`, `rt`
-and `rhai`). The principle behind it: **the host configures, the script queries.** The host builds
+feature `prometheus` (off by default; `prometheus = ["query_client"]`, which implies `http` and
+`rt`; the host module needs `rhai` too). The principle behind it: **the host configures, the script queries.** The host builds
 a `vynil_core::query_client::QueryClient` (base URL and path prefix, tenant, authentication,
 server CA, timeout, volume ceilings), derives a Rhai `Module` from it, and registers that module
 under the name it chooses. The script passes only the query and the time range — it never sees a
@@ -919,7 +919,7 @@ call the same kernel functions.
 ## 18. Feature `loki` — host module (the host registers it)
 
 Read connector for Loki, feature `loki` (off by default; `loki = ["query_client"]`, implying
-`http`, `rt` and `rhai`) — the same host-module principle as section 17, **no shared code with
+`http` and `rt`; the host module needs `rhai` too) — the same host-module principle as section 17, **no shared code with
 it** (the two features are independent). The host builds the `QueryClient`, derives the module
 and registers it under the name it chooses; the script passes only the LogQL query, the time
 range, the line limit and the direction — never a token, a URL or a tenant.

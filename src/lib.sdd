@@ -199,8 +199,10 @@ Must not:
     ./tooling.sdd les détient.
   Encoder un gate croisé `cfg(all(feature = ...))` dans une déclaration de module, de
     variante ou de fonction : les implications `k8s`/`oci`/`s3` ⇒ `rhai` sont portées par
-    ../Cargo.toml seul. Seule exception de déclaration : `pub mod diag_mock;` sous
-    `cfg(all(feature = "diag", feature = "rhai"))`, car `diag` n'implique pas `rhai`. Le doctest « Quick start » de la doc de crate est la seule occurrence
+    ../Cargo.toml seul. Seules exceptions de déclaration : les doubles Rhai `diag_mock`, `http_mock`,
+    `prometheus_mock`, `loki_mock` et `feeds_mock`, chacun sous `cfg(all(feature = "<feature>",
+    feature = "rhai"))`, car ni `diag` (#70), ni `http`, `prometheus`, `loki`, `feeds` (#78)
+    n'impliquent `rhai`. Le doctest « Quick start » de la doc de crate est la seule occurrence
     admise d'un gate croisé `all(...)` porté par la racine elle-même. Ce gate s'exprime par un
     `#![cfg_attr(all(feature = "rhai", feature = "hbs"), doc = ...)]` à la racine — aucun attribut
     de codeblock n'est capable de porter un `cfg`, et `cfg(...)` dans la liste d'attributs d'une

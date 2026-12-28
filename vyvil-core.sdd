@@ -557,6 +557,10 @@ Tasks:
   [x] Découpler `http`, `query_client`, `prometheus`, `loki`, `feeds` de `rhai` (issue #78) : ../Cargo.toml,
     ../CHANGELOG.md (cassant pour `default-features = false` sans `rhai`), ../AGENTS.md et
     ../.opencode/agents/validator.md (portes `http`, `http,rhai`, `feeds,rhai`, `prometheus,rhai`, `loki,rhai`).
+  [x] Ajouter à la batterie la mesure « `rhai` absent des graphes sans script » (relevé en revue de #85) :
+    ./AGENTS.md et ./.opencode/agents/validator.md ; corriger dans ./.opencode/agents/implementer.md et
+    implementer-primary.md le lien `http` ⇒ `rhai`, périmé depuis #78. Jumelle de ./tooling.sdd et de
+    ./.github/workflows/workflows.sdd, cochée dans le même commit.
 
 Done when:
   Chaque fichier de `src/` est couvert par une spec revue (`Owns` groupé admis pour les mocks),

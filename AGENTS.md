@@ -119,6 +119,8 @@ cargo clippy --no-default-features --features loki,rhai --all-targets -- -D warn
 cargo clippy --all-features --all-targets -- -D warnings
 cargo hack check --each-feature --no-dev-deps             # matrice chaque feature isolée
 cargo hack clippy --each-feature --no-dev-deps -- -D warnings
+# `rhai` absent des graphes sans script : la boucle ne doit afficher aucun « ÉCHEC »
+for f in http query_client prometheus loki feeds diag; do cargo tree -e normal -i rhai --no-default-features --features "$f" >/dev/null 2>&1 && echo "ÉCHEC : rhai dans $f"; done
 cargo +nightly fmt -- --check                         # voir rustfmt.toml
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps                  # lints rustdoc, default
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features   # lints rustdoc, toutes features

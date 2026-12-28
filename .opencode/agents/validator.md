@@ -117,6 +117,9 @@ RUSTDOCFLAGS="-D warnings" cargo hack doc --each-feature --no-dev-deps --no-deps
   n'introduit ni `handlebars/script_helper` ni `rhai`/`smartstring` — contrainte de l'issue #9.
   La porte `hbs,crypto` est dans la liste courante : ne la relance pas en plus sous une autre
   forme (`"hbs crypto"` et `hbs,crypto` sont le même graphe, mesuré).
+- Vérifier par `cargo tree -e normal -i rhai --no-default-features --features <f>`, pour chacune de
+  `http`, `query_client`, `prometheus`, `loki`, `feeds` et `diag`, que `rhai` est absent du graphe
+  (issues #70 et #78) : la commande doit échouer sur « did not match any packages ».
 - Chaque commande : résultat brut + exit code, jamais résumée par « ça passe ».
 
 ## 3. Synthèse (format imposé)

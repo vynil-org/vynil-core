@@ -247,6 +247,22 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
+      # Issues #70 et #78 : ces features n'impliquent pas `rhai`, ce qu'une compilation réussie
+      # ne prouve pas. `http,rhai` est le témoin positif du filtre.
+      - name: rhai absent des graphes sans script
+        run: |
+          set -eu
+          graph() { cargo tree -e normal --no-default-features --features "$1" --prefix none; }
+          control="$(graph http,rhai)"
+          grep -q '^rhai v' <<<"$control"
+          for features in http query_client prometheus loki feeds diag; do
+            packages="$(graph "$features")"
+            if grep -q '^rhai v' <<<"$packages"; then
+              echo "::error::rhai est dans le graphe de la feature $features"
+              exit 1
+            fi
+          done
+
       - name: cargo hack check --each-feature
         run: cargo hack check --each-feature --no-dev-deps
 
