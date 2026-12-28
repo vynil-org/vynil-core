@@ -35,11 +35,11 @@
 //!
 //! ```toml
 //! # default: Rhai + Handlebars + HTTP + crypto
-//! vynil-core = "0.10"
+//! vynil-core = "0.11"
 //! # Kubernetes project
-//! vynil-core = { version = "0.10", features = ["k8s"] }
+//! vynil-core = { version = "0.11", features = ["k8s"] }
 //! # Handlebars only, no Rhai/smartstring in the graph
-//! vynil-core = { version = "0.10", default-features = false, features = ["hbs", "crypto"] }
+//! vynil-core = { version = "0.11", default-features = false, features = ["hbs", "crypto"] }
 //! ```
 //!
 #![cfg_attr(
@@ -196,7 +196,8 @@ pub enum Error {
     /// Failure of the diagnostic API client (feature `diag`, see [`diag::DiagError`] and
     /// `diag.sdd`). Its Display carries a stable code of its own — `DIAG-001` to `DIAG-007`
     /// and `DIAG-500` for the diagnostic server, `DIAGC-001` to `DIAGC-006` for the client —
-    /// and never embeds a token or a credential-bearing URL.
+    /// and, with a client built by `kube`, never embeds a token or a credential-bearing URL. The
+    /// `tower` layers a host writes itself are responsible for the text of their own errors.
     #[cfg(feature = "diag")]
     #[cfg_attr(docsrs, doc(cfg(feature = "diag")))]
     #[error("{0}")]
