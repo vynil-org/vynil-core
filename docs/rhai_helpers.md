@@ -1037,13 +1037,23 @@ before the server:
   unauthorized (a `401`/`403` of the kube-apiserver: token refused, or no right on the aggregated
   API); `DIAGC-003` unavailable (`503`, or a `404` without a recognized `{code, message}` body:
   aggregated API unavailable or not registered); `DIAGC-004` unreachable (connection refused, DNS,
-  TLS, closed channel — a fixed message that never carries an URL); `DIAGC-005` timeout
+  TLS, closed channel — the message ends with the cause, the deepest error of the source chain, e.g.
+  `Connection refused (os error 111)` or `invalid peer certificate: UnknownIssuer`; an
+  authentication failure reads `authentication failed` and a text holding an URL reads
+  `details withheld`); `DIAGC-005` timeout
   (`DiagConfig::timeout`, applied around the whole send + body read); `DIAGC-006` bad response
   (unexpected status, content type or body). A `{code, message}` whose code is outside the list is
   a `DIAGC-006` too.
 
+Rust-side, `DiagError::Unreachable { cause }` and `DiagError::BadResponse { status, message }`
+(`status` is `Some` as soon as a response was received) expose these as fields. `DiagError` is
+`#[non_exhaustive]`: a `match` on it needs a wildcard arm.
+
 Script-side, an error is a script failure carrying the error's `Display` — code included
-(`DIAGC-001`, `DIAG-002`, …). No message ever carries a token or an URL. The double
+(`DIAGC-001`, `DIAG-002`, …). No message carries a token or an URL with a client built by `kube` (including `bearer_client`).
+Two limits on the `cause` of `DIAGC-004`: a TLS name mismatch quotes the server host name and the
+names of its certificate; and a host that hands over a `kube::Client` made of its own `tower`
+layers is responsible for what their errors say (only a text holding `://` is withheld). The double
 `diag_mock_module(fixtures)` serves the same function from fixtures: see [mocking.md](mocking.md).
 
 ### `bearer_client` — the "user token" case

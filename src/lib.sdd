@@ -95,8 +95,9 @@ Must:
       {key}`, `S3-004 S3 backend error: {0}` (seul le code est contractuel, le texte suit).
     `diag` → @variant-Error::Diag — `#[from]` @crate::diag::DiagError — `{0}`, dont le Display porte un code
       stable de deux familles : `DIAG-001` à `DIAG-007` et `DIAG-500` (erreurs du serveur de diagnostic, code
-      conservé) et `DIAGC-001` à `DIAGC-006` (erreurs du client, avant le serveur) ; le Display n'embarque
-      jamais de jeton ni d'URL (voir ./diag.sdd).
+      conservé) et `DIAGC-001` à `DIAGC-006` (erreurs du client, avant le serveur) ; avec un client construit
+      par kube, le Display n'embarque jamais de jeton ni d'URL — le texte des couches @tower qu'un hôte écrit
+      lui-même reste à sa charge (voir ./diag.sdd).
   Deux textes embarquent un code brut sans constante : `KEY-ALGO-001` (non gated) et
     `KEY-OPENSSL-001` (crypto) — gelés dans le Display : ce sont des identifiants stables
     faits pour être recherchés par les consommateurs, contrat d'API dit dans la rustdoc de
@@ -262,8 +263,10 @@ Tasks:
     ./feeds.sdd, ./query_client.sdd, ./prometheus.sdd, ./loki.sdd, de ../vyvil-core.sdd (feature) et de
     ../tooling.sdd (portes), cochée dans le même commit que la dernière d'entre elles. Aucune API existante
     ne change : additif.
-  [ ] Les trois extraits `vynil-core = ...` de la rustdoc racine passent de `0.9` à `0.10` avec la livraison
+  [x] Les trois extraits `vynil-core = ...` de la rustdoc racine passent de `0.9` à `0.10` avec la livraison
     de ../vyvil-core.sdd (tâche « Livrer 0.10.0 », même commit).
+  [x] Les trois extraits `vynil-core = ...` de la rustdoc racine passent de `0.10` à `0.11` avec la
+    livraison de ../vyvil-core.sdd (tâche « Livrer 0.11.0 », issue #81 ; relevé en revue de #83).
   [x] Les trois extraits `vynil-core = ...` de la rustdoc racine passent de `0.7` à `0.8` avec la
     livraison de ./vyvil-core.sdd (tâche « Livrer 0.8.0 », même commit).
   [x] Les trois extraits `vynil-core = ...` de la rustdoc racine passent de `0.8` à `0.9` avec la
