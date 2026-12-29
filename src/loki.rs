@@ -2,9 +2,11 @@
 //! [`crate::query_client`] — same host-module principle as the `prometheus` feature, with NO
 //! shared code with it (the two features are independent).
 //!
-//! The host builds a [`crate::query_client::QueryClient`], derives a [`rhai::Module`] from
-//! [`crate::loki::loki_module`] and registers it under the name it chooses
-//! ([`rhai::Engine::register_static_module`]). The script passes only the `LogQL` query, the time
+//! The Rust core (`LokiClient`, `LogsResult`, `Direction`, the decode pipeline) stands under the
+//! `loki` feature alone (issue #78). The Rhai face additionally needs `rhai`: the host builds a
+//! [`crate::query_client::QueryClient`], derives a `rhai::Module` from `loki_module` and registers
+//! it under the name it chooses (`rhai::Engine::register_static_module`). The script passes only
+//! the `LogQL` query, the time
 //! range, the line limit and the direction; it never sees a token, a URL or a tenant. There is
 //! deliberately no global registrar: a client is bound to one configured instance
 //! (`loki.sdd`, `Must` — host-module pattern, no `loki_rhai_register`).
@@ -18,18 +20,18 @@
 //! of one stream within the same millisecond can share a `t` (decided 2026-11-19) — and `texte`
 //! is the line exactly as Loki rendered it, untransformed and unmasked.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::BTreeMap;
 
+#[cfg(feature = "rhai")]
 use rhai::{Array, Dynamic, FnNamespace, FuncRegistration, ImmutableString, Map, Module};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Error, RhaiRes,
-    chrono::DateTimeHandler,
-    engine::documented,
+    Error,
     query_client::{QueryClient, QueryError, QueryOutcome, run_blocking},
-    rhai_err, rhai_err_str,
 };
+#[cfg(feature = "rhai")]
+use crate::{RhaiRes, chrono::DateTimeHandler, engine::documented, rhai_err, rhai_err_str};
 
 /// One stream of the normalized output: its selector labels and its lines in server order.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -53,6 +55,8 @@ pub struct LogsResult {
 
 impl LogsResult {
     /// The normalized shape as a script `map`: `{ streams: [...], truncated: bool }`.
+    #[cfg(feature = "rhai")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "rhai")))]
     #[must_use]
     pub fn to_rhai_map(&self) -> Map {
         let streams: Array = self
@@ -83,12 +87,14 @@ impl LogsResult {
     }
 }
 
+#[cfg(feature = "rhai")]
 impl From<&LogsResult> for Map {
     fn from(value: &LogsResult) -> Self {
         value.to_rhai_map()
     }
 }
 
+#[cfg(feature = "rhai")]
 impl From<LogsResult> for Map {
     fn from(value: LogsResult) -> Self {
         value.to_rhai_map()
@@ -156,32 +162,41 @@ impl LokiClient {
     }
 }
 
+// ── Face script (issue #78) ─────────────────────────────────────────────────
+//
+// Gated `rhai` in its entirety: the kernel above keeps no Rhai type in any of its signatures,
+// `rhai` is what wires the host module and its mock twin (loki.sdd, `Must`).
+
+#[cfg(feature = "rhai")]
 /// What a streaming read is served by: the live kernel client, or the fixture table of the mock
 /// (the `loki_mock` twin, same module shape and same output forms).
 pub(crate) enum Backend {
     /// Real connector over the query kernel.
     Live(QueryClient),
     /// Fixture table of the mock: (`LogQL` expression → normalized response), no network.
-    Fixtures(Arc<Vec<(String, LogsResult)>>),
+    Fixtures(std::sync::Arc<Vec<(String, LogsResult)>>),
 }
 
+#[cfg(feature = "rhai")]
 impl Clone for Backend {
     fn clone(&self) -> Self {
         match self {
             Self::Live(client) => Self::Live(client.clone()),
-            Self::Fixtures(pairs) => Self::Fixtures(Arc::clone(pairs)),
+            Self::Fixtures(pairs) => Self::Fixtures(std::sync::Arc::clone(pairs)),
         }
     }
 }
 
 /// `///` comment and parameter names of `query_range` (carried under `metadata` only, one source
 /// for the real module and its mock twin).
+#[cfg(feature = "rhai")]
 pub(crate) const QUERY_RANGE_DOC: &[&str] = &[
     "/// Range log query `expr` (LogQL) from `start` to `end` (i64 UTC milliseconds or",
     "/// DateTimeHandler), at most `limit` lines (capped by the host's max_lines) in `direction`",
     "/// (\"forward\" or \"backward\"). Fails as a script error on invalid input or end < start,",
     "/// and typably on query errors (QUERY-001..009).",
 ];
+#[cfg(feature = "rhai")]
 pub(crate) const QUERY_RANGE_PARAMS: &[&str] = &[
     "expr: string",
     "start: i64|DateTimeHandler",
@@ -194,6 +209,8 @@ pub(crate) const QUERY_RANGE_PARAMS: &[&str] = &[
 /// Host module of the connector: the script function `query_range` bound to `client`, registrable
 /// by [`rhai::Engine::register_static_module`] under the host's chosen name. There is no global
 /// registrar by design (`loki.sdd`).
+#[cfg(feature = "rhai")]
+#[cfg_attr(docsrs, doc(cfg(feature = "rhai")))]
 #[must_use]
 pub fn loki_module(client: QueryClient) -> Module {
     let mut module = Module::new();
@@ -204,6 +221,7 @@ pub fn loki_module(client: QueryClient) -> Module {
 /// Poses the script function `query_range` of the host-module shape on `module`, over one
 /// `backend`. Shared verbatim by [`loki_module`] and `loki_mock_module` so the two expose the
 /// same name, metadata and output forms.
+#[cfg(feature = "rhai")]
 pub(crate) fn set_query_fns(module: &mut Module, backend: Backend) {
     let _ = documented(
         FuncRegistration::new("query_range").with_namespace(FnNamespace::Internal),
@@ -222,6 +240,7 @@ pub(crate) fn set_query_fns(module: &mut Module, backend: Backend) {
     );
 }
 
+#[cfg(feature = "rhai")]
 fn query_range_impl(
     backend: &Backend,
     expr: &str,
@@ -303,6 +322,7 @@ fn query_range_sync(
 }
 
 /// Response of the mock backend: the fixture whose expression matches, first entry wins.
+#[cfg(feature = "rhai")]
 fn fixture_response(pairs: &[(String, LogsResult)], expr: &str) -> RhaiRes<Map> {
     pairs
         .iter()
@@ -312,6 +332,7 @@ fn fixture_response(pairs: &[(String, LogsResult)], expr: &str) -> RhaiRes<Map> 
 }
 
 /// A time bound: `i64` UTC milliseconds, or a [`DateTimeHandler`] read through its UTC instant.
+#[cfg(feature = "rhai")]
 fn time_to_ms(what: &str, value: &Dynamic) -> RhaiRes<i64> {
     if let Ok(millis) = value.as_int() {
         return Ok(millis);
@@ -470,12 +491,14 @@ fn outcome_to_logs(outcome: QueryOutcome<LogStream>, cap: usize) -> crate::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::query_client::{QueryAuth, QueryClientConfig, QueryLimits};
+    #[cfg(feature = "rhai")] use crate::query_client::QueryAuth;
+    use crate::query_client::{QueryClientConfig, QueryLimits};
     use httpmock::{MockServer, prelude::GET};
-    use rhai::{Engine, Scope};
+    #[cfg(feature = "rhai")] use rhai::{Engine, Scope};
     use serde_json::{Value as Json, json};
 
     const T0: i64 = 1_700_000_000_000; // ms UTC
+    #[cfg(feature = "rhai")]
     const SECRET: &str = "s3cr3t";
 
     fn set_name() {
@@ -490,6 +513,7 @@ mod tests {
         .expect("config valide")
     }
 
+    #[cfg(feature = "rhai")]
     fn logs_engine(module: Module) -> Engine {
         let mut engine = Engine::new();
         engine.register_static_module("logs", module.into());
@@ -501,6 +525,7 @@ mod tests {
     }
 
     // Navigation des sorties de script côté Rust : Dynamic ne s'indexe pas en Rust.
+    #[cfg(feature = "rhai")]
     fn key(v: &Dynamic, k: &str) -> Dynamic {
         v.clone()
             .cast::<Map>()
@@ -509,6 +534,7 @@ mod tests {
             .map(|(_, d)| d)
             .expect("la clé est présente dans la map")
     }
+    #[cfg(feature = "rhai")]
     fn at(v: &Dynamic, i: usize) -> Dynamic {
         v.clone()
             .into_array()
@@ -517,14 +543,17 @@ mod tests {
             .nth(i)
             .expect("index dans le tableau")
     }
+    #[cfg(feature = "rhai")]
     fn as_i64(v: &Dynamic) -> i64 {
         v.as_int().unwrap_or_else(|e| panic!("i64 attendu : {e}"))
     }
+    #[cfg(feature = "rhai")]
     fn as_text(v: &Dynamic) -> String {
         v.clone()
             .into_string()
             .unwrap_or_else(|e| panic!("chaîne attendue : {e}"))
     }
+    #[cfg(feature = "rhai")]
     fn stream_lines(v: &Dynamic) -> usize {
         key(v, "lines").clone().into_array().unwrap().len()
     }
@@ -548,6 +577,7 @@ mod tests {
     // Scenario « requête de plage nominale »
     // ══════════════════════════════════════════════════════════════════════
 
+    #[cfg(feature = "rhai")]
     #[tokio::test(flavor = "multi_thread")]
     async fn scenario_plage_nominale_deux_flux_trois_lignes() {
         set_name();
@@ -598,6 +628,7 @@ mod tests {
     // Scenario « limite et direction »
     // ══════════════════════════════════════════════════════════════════════
 
+    #[cfg(feature = "rhai")]
     #[tokio::test(flavor = "multi_thread")]
     async fn scenario_limit_superieur_au_plafond_rend_les_lignes_en_plus_truncated() {
         // Le serveur rend plus de lignes que le plafond retenu (il ignore son propre `limit`) :
@@ -638,6 +669,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "rhai")]
     #[tokio::test(flavor = "multi_thread")]
     async fn scenario_limit_rame_a_max_lines_du_cote_hote() {
         // max_lines = 50 côté hôte, limit = 500 côté script : la requête part avec limit=50.
@@ -669,6 +701,7 @@ mod tests {
         m.assert_calls(1);
     }
 
+    #[cfg(feature = "rhai")]
     #[test]
     fn scenario_direction_invalide_echoue_sans_reseau() {
         // Sans requête réseau : le client pointe 127.0.0.1:1, toute partie échouerait
@@ -686,6 +719,7 @@ mod tests {
     // Scenario « dépassement d'octets »
     // ══════════════════════════════════════════════════════════════════════
 
+    #[cfg(feature = "rhai")]
     #[tokio::test(flavor = "multi_thread")]
     async fn scenario_depassement_octets_flux_complets_truncated() {
         // Réponse volumineuse (400 flux de 5 lignes d'environ 90 octets ≈ 200 Ko), max_bytes bas
@@ -758,6 +792,7 @@ mod tests {
     // Scenario « syntaxe LogQL invalide »
     // ══════════════════════════════════════════════════════════════════════
 
+    #[cfg(feature = "rhai")]
     #[tokio::test(flavor = "multi_thread")]
     async fn scenario_syntaxe_logql_invalide_sans_jeton() {
         set_name();
@@ -793,6 +828,7 @@ mod tests {
     // Scenario « nanosecondes tronquées en millisecondes »
     // ══════════════════════════════════════════════════════════════════════
 
+    #[cfg(feature = "rhai")]
     #[tokio::test(flavor = "multi_thread")]
     async fn scenario_ns_tronque_en_ms() {
         set_name();
@@ -827,6 +863,7 @@ mod tests {
     // Scenario « tenant et jeton non exposés »
     // ══════════════════════════════════════════════════════════════════════
 
+    #[cfg(feature = "rhai")]
     #[tokio::test(flavor = "multi_thread")]
     async fn scenario_tenant_et_jeton_reseau_seuls() {
         set_name();
@@ -879,6 +916,7 @@ mod tests {
     // Scenario « même script sous le vrai module et sous le mock »
     // ══════════════════════════════════════════════════════════════════════
 
+    #[cfg(feature = "rhai")]
     #[tokio::test(flavor = "multi_thread")]
     async fn scenario_meme_script_sous_le_reel_et_le_mock() {
         set_name();
@@ -927,7 +965,7 @@ mod tests {
     // Scenario « fonctions documentées sous metadata (loki) »
     // ══════════════════════════════════════════════════════════════════════
 
-    #[cfg(feature = "metadata")]
+    #[cfg(all(feature = "metadata", feature = "rhai"))]
     #[test]
     fn scenario_fonctions_documentees_sous_metadata() {
         // Le client ne sert aucune requête ici : l'adresse n'est jamais touchée.
@@ -972,6 +1010,7 @@ mod tests {
     // Verrous des Must/Handles sans Scenario propre
     // ══════════════════════════════════════════════════════════════════════
 
+    #[cfg(feature = "rhai")]
     #[tokio::test(flavor = "multi_thread")]
     async fn scenario_bornes_en_datetimehandler() {
         use chrono::{TimeZone, Utc};
@@ -1006,6 +1045,7 @@ mod tests {
         m.assert_calls(1);
     }
 
+    #[cfg(feature = "rhai")]
     #[tokio::test(flavor = "multi_thread")]
     async fn flux_vide_et_etiquettes_absentes() {
         set_name();
@@ -1044,6 +1084,7 @@ mod tests {
         assert!(labels.is_empty(), "étiquettes absentes : labels est la map vide");
     }
 
+    #[cfg(feature = "rhai")]
     #[tokio::test(flavor = "multi_thread")]
     async fn texte_rendu_sans_transformation_ni_masquage() {
         // La ligne telle que Loki la rend : identifiants d'apparence sensible inclus, intacts
@@ -1071,6 +1112,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "rhai")]
     #[test]
     fn entrees_invalides_en_echec_de_script() {
         // Sans requête réseau : le client pointe 127.0.0.1:1, toute partie échouerait
@@ -1122,8 +1164,11 @@ mod tests {
                 "truncated": true
             })
         );
-        let map: Map = (&r).into();
-        assert_eq!(map.len(), 2, "streams et truncated");
+        #[cfg(feature = "rhai")]
+        {
+            let map: Map = (&r).into();
+            assert_eq!(map.len(), 2, "streams et truncated");
+        }
     }
 
     // ══════════════════════════════════════════════════════════════════════
@@ -1149,16 +1194,33 @@ mod tests {
             .query_range("{app=\"x\"}", T0, T0 + 60_000, 100, Direction::Backward)
             .await
             .expect("LokiClient::query_range nominal");
-        let script = logs_engine(loki_module(client_on(server.port())))
-            .eval::<Dynamic>(
-                "logs::query_range(\"{app=\\\"x\\\"}\", 1700000000000, 1700000060000, 100, \"backward\")",
-            )
-            .expect("module de script nominal");
+        // Verrou noyau (issue #78) : sans `rhai`, la même lecture par le client Rust rend la même
+        // forme normalisée sérialisée (le volet script ci-dessous garde la comparaison en map).
         assert_eq!(
-            Dynamic::from(Map::from(&rust)).to_string(),
-            script.to_string(),
-            "le LogsResult Rust égale la conversion en map du résultat de script"
+            serde_json::to_value(&rust).expect("LogsResult est sérialisable"),
+            json!({
+                "streams": [
+                    { "labels": { "app": "a" },
+                      "lines": [[1_700_000_000_123_i64, "ligne a1"], [1_700_000_001_000_i64, "ligne a2"]] },
+                    { "labels": { "app": "b" },
+                      "lines": [[1_700_000_000_500_i64, "ligne b1"]] }
+                ],
+                "truncated": false
+            })
         );
+        #[cfg(feature = "rhai")]
+        {
+            let script = logs_engine(loki_module(client_on(server.port())))
+                .eval::<Dynamic>(
+                    "logs::query_range(\"{app=\\\"x\\\"}\", 1700000000000, 1700000060000, 100, \"backward\")",
+                )
+                .expect("module de script nominal");
+            assert_eq!(
+                Dynamic::from(Map::from(&rust)).to_string(),
+                script.to_string(),
+                "le LogsResult Rust égale la conversion en map du résultat de script"
+            );
+        }
     }
 
     // ══════════════════════════════════════════════════════════════════════

@@ -44,7 +44,7 @@ de la spec.
   ajoutée sans que la spec la mentionne dans `Depends on`.
 - Features : toute modification touchant `rhai`/`hbs`/`hbs-scripting`/`http`/`crypto`/`k8s`/
   `oci`/`s3` exige les combos `--no-default-features --features X` correspondantes, et le
-  respect des liens `k8s`/`oci`/`s3`/`http` ⇒ `rhai` et de l'isolation de `hbs-scripting`.
+  respect des liens `k8s`/`oci`/`s3` ⇒ `rhai` et de l'isolation de `hbs-scripting`.
 
 ## Limites
 

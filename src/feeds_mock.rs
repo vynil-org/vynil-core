@@ -6,6 +6,9 @@
 //! from fixtures instead of a server: feeds served from fixture bodies, ETag and Last-Modified
 //! SIMULATED (a second pass replaying the returned cursor answers `not_modified`), no network and
 //! no `tokio`. A script written against the real module runs unmodified under this one.
+//!
+//! Like the Rhai face it doubles, the module exists under `feeds` AND `rhai` only
+//! (issue #78) — it is a Rhai-only test double.
 
 use std::sync::Arc;
 

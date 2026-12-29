@@ -111,6 +111,10 @@ Must:
     dans la batterie de l'agent `validator`, dans la liste de commandes de ./AGENTS.md et dans
     la matrice de jobs de
     ./.github/workflows/test.yml, en lockstep (./vyvil-core.sdd).
+  Mesurer par `cargo tree -e normal -i rhai` que `rhai` est absent du graphe de chacune des features
+    `http`, `query_client`, `prometheus`, `loki`, `feeds` et `diag` prise seule (issues #70 et #78) : la mesure
+    figure dans la batterie de l'agent `validator`, dans ./AGENTS.md et dans ./.github/workflows/test.yml,
+    en lockstep (./vyvil-core.sdd).
   Compiler et linter chaque feature isolément par une règle, non par une liste manuelle :
     `cargo hack check --each-feature --no-dev-deps` puis le harnais clippy de même (décision
     actée), de sorte que chaque module gated (`fs`, `shell`, `password`, `crypto`, `http`, `hbs`
@@ -328,6 +332,10 @@ Tasks:
   [x] Ajouter ./clippy.toml (issue #80) : `disallowed-methods` sur `with_default`, `set_default` et
     `set_global_default` de `tracing::subscriber` et `tracing::dispatcher`, avec pour raison le renvoi à
     @crate::test_capture. La seule exemption est dans ./src/test_capture.rs. Se coche après les migrations.
+  [x] Issue #78 : portes `http`, `http,rhai`, `feeds,rhai`, `prometheus,rhai`, `loki,rhai` (test et clippy) dans
+    le lockstep de la batterie. Jumelle de ./.github/workflows/workflows.sdd.
+  [x] Faire entrer dans le lockstep la mesure « `rhai` absent des graphes sans script » (relevé en revue de
+    #85). Jumelle de ./vyvil-core.sdd et de ./.github/workflows/workflows.sdd, cochée dans le même commit.
 
 Done when:
   `cargo clippy --all-targets -- -D warnings` et `cargo clippy --all-features --all-targets
