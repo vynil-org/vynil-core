@@ -33,6 +33,12 @@ A breaking release: the `diag` errors (#81), `k8s` for Rust code building or des
   Its message is unchanged.
 - `diag::DiagError` is now `#[non_exhaustive]`.
 
+### Fixed
+
+- `QueryClient` (`prometheus` and `loki` connectors) now bounds the wait for the response: its
+  `timeout` is an absolute deadline posed before the send, so a silent server fails with `Timeout` at
+  the deadline instead of after the non-configurable client timeout of `RestClient` (#90).
+
 ## 0.10.3
 
 A feature release, additive: one new off-by-default feature. No existing public API changes.

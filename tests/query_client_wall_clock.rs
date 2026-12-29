@@ -1,19 +1,18 @@
-//! `query_client.sdd` — verrou du `Must` délai : le reclassement wall-clock.
+//! `query_client.sdd` — verrou du `Must` délai : l'échéance préempte l'envoi.
 //!
 //! Binaire dédié, face externe du noyau de lecture (hôte configure, script interroge). Le
-//! `Must` délai contracte un deadline ABSOLU, wall-clock, qui couvre connexion ET lecture :
-//! l'échéance est réévaluée à chaque phase (`deadline_elapsed` après l'établissement de la
-//! réponse, budget résiduel reconverti depuis `started` à chaque morceau), non pas reposée en
-//! timeout par opération.
+//! `Must` délai contracte un deadline ABSOLU, wall-clock, posé AVANT l'envoi : il couvre la
+//! connexion, l'attente des en-têtes de réponse et la lecture du corps, chaque morceau étant
+//! borné par le budget résiduel (`deadline_elapsed` après l'établissement de la réponse, budget
+//! résiduel reconverti depuis `started` à chaque morceau).
 //!
-//! Verrou : un serveur qui diffère sa réponse d'1 s au-delà d'un budget hôte de 300 ms doit
-//! rendre `QueryError::Timeout` ET rendre la main avant la tolérance de 2 s. Sans le
-//! reclassement wall-clock, l'un des deux manque : le timeout par opération laisserait la
-//! réponse de succès arriver à +1 s (le résultat serait `Ok`), et une classification qui ne
-//! regarde que la source reqwest n'échouerait en `Timeout` qu'au timeout-client de 5 min de
-//! `./src/http.rs` — très au-delà de la tolérance. C'est le test manquant que cette face verrouille ;
-//! la face type d'erreur seule était déjà jouée par `silent_server_is_timeout` dans
-//! `./src/query_client.rs`.
+//! Verrou : un serveur qui diffère sa réponse de 5 s au-delà d'un budget hôte de 300 ms doit
+//! rendre `QueryError::Timeout` ET rendre la main avant la tolérance de 2 s. Sans préemption de
+//! l'envoi, l'un des deux manque : le timeout par opération laisserait la réponse de succès
+//! arriver à +5 s (le résultat serait `Ok`), et une classification qui ne regarde que la source
+//! reqwest n'échouerait en `Timeout` qu'au timeout-client de 5 min de `./src/http.rs` — très
+//! au-delà de la tolérance. C'est le test manquant que cette face verrouille ; la face type
+//! d'erreur seule était déjà jouée par `silent_server_is_timeout` dans `./src/query_client.rs`.
 //!
 //! Porte : `feature = "query_client"` — la porte réelle des pairs (tout `./src/query_client.rs` est
 //! gate par cette feature interne, activee par `prometheus` ou `loki`, qui impliquent `http` et `rt`
@@ -21,9 +20,9 @@
 //! portes `rt` et `rhai,rt` ce fichier se compile a vide, comme ses pairs de ./tests sous
 //! `#![cfg(...)]`.
 //!
-//! Tolérance lâche (2 s pour un délai serveur de 1 s) : ce verrou porte sur un ordre de grandeur
-//! (le délai global borne l'échéance, pas le timeout-client de 5 min), pas sur une latence fine —
-//! il ne doit pas devenir un flake de CI.
+//! Tolérance lâche (2 s pour un délai serveur de 5 s) : ce verrou porte sur un ordre de grandeur
+//! (l'échéance borne l'appel, pas le timeout-client de 5 min), pas sur une latence fine — il ne
+//! doit pas devenir un flake de CI.
 #![cfg(feature = "query_client")]
 
 use std::time::{Duration, Instant};
@@ -36,8 +35,9 @@ use vynil_core::{
 
 /// Délai global posé par l'hôte, très court pour que l'échéance tombe bien avant la réponse.
 const GLOBAL_BUDGET: Duration = Duration::from_millis(300);
-/// Différé du serveur : au-dessus du budget, bien sous la tolérance.
-const SERVER_DELAY: Duration = Duration::from_secs(1);
+/// Différé du serveur : bien au-delà du budget ET de la tolérance, pour que rendre la main
+/// avant l'échéance ne puisse pas se confondre avec la réponse servie.
+const SERVER_DELAY: Duration = Duration::from_secs(5);
 /// Tolérance d'échéance : tout ce qui n'est pas le deadline wall-clock (timeout-client de
 /// 5 min, réponse servie `Ok`) tombe hors de cette borne.
 const DEADLINE_TOLERANCE: Duration = Duration::from_secs(2);

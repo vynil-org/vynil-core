@@ -54,12 +54,13 @@ Must:
     avant le plafond est rendu, avec `truncated: true` ; jamais de série ou de flux rendu à moitié
     sans que `truncated` le dise. L'erreur typée `TooLarge` ne sert que si le premier élément
     dépasse à lui seul le plafond d'octets.
-  Appliquer le délai de requête par @tokio::time::timeout autour de la lecture entière (le
-    @crate::http::RestClient a un délai non configurable, décision actée de ./http.sdd, qui ne
-    change pas) : le délai couvre connexion ET lecture du corps — arbitrage du développeur
-    principal (2026-11-18) : la connexion n'est pas préemptée par le timeout configuré mais
-    bornée par le délai de @crate::http::RestClient et reclassée `Timeout` au retour
-    (deadline absolu partagé) ; le reclassement wall-clock satisfait le `Must`.
+  Appliquer le délai de requête comme une échéance ABSOLUE, posée avant l'envoi et couvrant connexion,
+    attente des en-têtes de réponse ET lecture du corps (erreur ou flux) : l'envoi est préempté par
+    @tokio::time::timeout autour de @crate::http::RestClient::http_get_async (`pub`, déjà exposé ;
+    ./http.sdd ne change pas), chaque morceau du corps par le budget résiduel. Un serveur muet rend
+    `Timeout` à l'échéance, jamais au bout du délai non configurable de @crate::http::RestClient (issue
+    vynil-org/vynil-core#90, remplace l'arbitrage du 2026-11-18 qui ne reclassait qu'au retour). Le futur
+    @tokio::time::timeout se construit DANS le bloc async passé à @crate::rt::block_on.
   Calculer le pas automatique (`step: "auto"`) pour tenir dans le plafond de points :
     `max(1 s, ceil(durée / max_points))` arrondi à la seconde supérieure ; refuser un pas explicite
     trop fin (durée / pas > max_points) par l'erreur typée `StepTooFine`, qui porte le pas minimal
@@ -129,7 +130,7 @@ Tasks:
   [x] Arbitrages du développeur principal (2026-11-18), consignés au contrat : verrous structurels
     acceptés pour « sans requête réseau » (pureté de @crate::query_client::resolve_step + port
     invalide) et « mémoire bornée » (lecture chunk par chunk, borne du rendu) ; reclassement
-    wall-clock du délai de connexion accepté ci-dessus (`Must` délai) ; le `Debug` de
+    wall-clock du délai de connexion accepté (`Must` délai d'alors, remplacé par l'issue #90) ; le `Debug` de
     @crate::query_client::QueryClientConfig affiche `base_url` en clair — une URL à identifiants
     n'est pas le cas nominal (l'auth passe par @crate::query_client::QueryAuth), hors périmètre.
   [x] Appliquer `max_series` à la porte du noyau (amendement `Must` plafonds du 2026-11-19,
@@ -168,6 +169,15 @@ Tasks:
     est proscrit par le harnais) ; un troisième client l'étendra.
   [x] Découpler de `rhai` (issue #78) selon le premier `Must` : tests d'abord, les tests de script gatés
     sur `rhai`, le noyau testé sans lui. Jumelles : ../vyvil-core.sdd, ./lib.sdd, ../tooling.sdd.
+
+  [x] Préempter l'envoi à l'échéance (issue vynil-org/vynil-core#90, `Must` délai) : test d'abord, qui
+    mesure la durée ; puis `stream_query`. Reprendre la rustdoc de `QueryClientConfig::timeout` et de
+    ../tests/query_client_wall_clock.rs. Jumelle de ../vyvil-core.sdd (CHANGELOG).
+
+Scenario: serveur qui ne répond pas, main rendue à l'échéance
+  Given un serveur qui accepte la connexion et répond après 5 s, et `timeout` = 400 ms
+  When `stream_query` est appelé sous un runtime multi-thread
+  Then l'erreur est `Timeout` et l'appel a duré moins de 2 s
 
 Scenario: plage dépassant le plafond de points
   Given `max_points = 1000` et une plage de 7 jours
