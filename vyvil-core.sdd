@@ -554,6 +554,8 @@ Tasks:
     `Unreachable { cause }`, `BadResponse { status, message }` et `#[non_exhaustive]` sur `DiagError`.
   [x] Compléter l'entrée `0.11.0` de ../CHANGELOG.md (issue #79) : `K8sContext`, `k8s_module_with`, et le champ
     privé de `K8sGeneric` (plus de littéral hors crate).
+  [x] Ajouter à l'entrée `0.11.0` de ../CHANGELOG.md, sous un titre `### Fixed`, le délai de `QueryClient`
+    qui borne désormais l'attente de la réponse (issue #90). Jumelle de ./src/query_client.sdd.
   [x] Découpler `http`, `query_client`, `prometheus`, `loki`, `feeds` de `rhai` (issue #78) : ../Cargo.toml,
     ../CHANGELOG.md (cassant pour `default-features = false` sans `rhai`), ../AGENTS.md et
     ../.opencode/agents/validator.md (portes `http`, `http,rhai`, `feeds,rhai`, `prometheus,rhai`, `loki,rhai`).

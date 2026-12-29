@@ -113,7 +113,10 @@ pub struct QueryClientConfig {
     pub auth: QueryAuth,
     /// Server CA certificate (PEM), validated at [`QueryClient::new`].
     pub server_ca: Option<String>,
-    /// Request deadline covering both the connection and the streaming body read.
+    /// Request deadline, an ABSOLUTE budget posed before the send: it preempts the send (connection
+    /// and waiting for the response headers) as well as the streaming body read. A silent server
+    /// fails with [`QueryError::Timeout`] at the deadline, not after the non-configurable client
+    /// timeout of [`crate::http::RestClient`].
     pub timeout: Duration,
     /// Volume ceilings.
     pub limits: QueryLimits,
@@ -343,6 +346,10 @@ impl QueryClient {
     /// read element is never returned. The memory stays bounded by the ceilings: the body is
     /// never loaded whole.
     ///
+    /// The deadline of [`QueryClientConfig::timeout`] is absolute and posed before the send: it
+    /// preempts the request (connection and response headers) and bounds every body chunk by the
+    /// remaining budget, so a silent server answers [`QueryError::Timeout`] at the deadline.
+    ///
     /// This is the generic hook the `prometheus` and `loki` connectors branch their shapes onto:
     /// `decode` is their per-element form mapper, free to fail with
     /// [`crate::Error::Query`] [`QueryError::NonFinite`] or any connector error.
@@ -361,9 +368,21 @@ impl QueryClient {
         let started = Instant::now();
         let timeout = self.config.timeout;
         let mut rest = self.rest.clone();
-        let mut response = match rest.http_get(&full) {
-            Ok(response) => response,
-            Err(e) => return Err(self.classify_transport(e, &full)),
+        // L'échéance ABSOLUE est posée avant l'envoi (`query_client.sdd`, `Must` délai) : la
+        // connexion et l'attente des en-têtes de réponse sont préemptées, un serveur muet rend
+        // `Timeout` à l'échéance et non au bout du délai non configurable de `RestClient`. Le
+        // futur `tokio::time::timeout` se construit DANS le bloc async du pont `crate::rt` :
+        // construit hors runtime, il panique.
+        let mut response = match crate::rt::block_on(async {
+            tokio::time::timeout(timeout, rest.http_get_async(&full)).await
+        }) {
+            Ok(Ok(Ok(response))) => response,
+            // Échec du client (connexion refusée, TLS, source injoignable) : classé par sa source.
+            Ok(Ok(Err(http))) => return Err(self.classify_transport(http, &full)),
+            // Échéance atteinte pendant l'envoi : main rendue ici, la requête abandonnée.
+            Ok(Err(_elapsed)) => return Err(self.timeout_error(&full)),
+            // Erreur du pont `crate::rt::block_on`, classée comme un échec de transport.
+            Err(bridge) => return Err(self.classify_transport(bridge, &full)),
         };
         if deadline_elapsed(started, timeout) {
             return Err(self.timeout_error(&full));
@@ -1325,6 +1344,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn silent_server_is_timeout() {
         // « un autre qui ne répond pas » : le serveur diffère sa réponse bien au-delà du délai.
+        // Le Scenario « serveur qui ne répond pas, main rendue à l'échéance » exige en plus que
+        // l'appel RENDE la main à l'échéance : le délai préempte l'envoi, il ne reclasse pas le
+        // retour du délai non configurable de `crate::http::RestClient`.
         crate::set_client_name(|| "vynil-core-tests".to_string());
         let server = MockServer::start();
         server.mock(|when, then| {
@@ -1336,12 +1358,20 @@ mod tests {
         let mut cfg = base_config(server.port());
         cfg.timeout = Duration::from_millis(400);
         let client = QueryClient::new(cfg).expect("config valide");
+        let started = Instant::now();
         let err = client
             .stream_query("api/v1/query", complete_matrix_element)
             .expect_err("le délai couvre la requête");
+        let elapsed = started.elapsed();
         assert!(
             matches!(err, crate::Error::Query(QueryError::Timeout { .. })),
             "Timeout attendu, rendu : {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "la main doit être rendue à l'échéance, pas au bout du différé serveur de 5 s : \
+             {} ms écoulées pour un délai de 400 ms",
+            elapsed.as_millis()
         );
     }
 
