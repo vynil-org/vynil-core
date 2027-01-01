@@ -200,7 +200,7 @@ http-body-util = { version = "0.1", optional = true }
 # construire un `AuthInfo`. Même version que celle déjà tirée dans le graphe par kube-client
 # (0.10.x), aucun crate nouveau.
 secrecy = { version = "0.10", optional = true }
-oci-client = { version = "0.18.0", default-features = false, features = ["rustls-tls"], optional = true }
+oci-client = { version = "0.20.0", default-features = false, features = ["rustls-tls"], optional = true }
 object_store = { version = "0.14", features = ["aws"], optional = true }
 # Byte buffers of the S3 client (`S3Store::get`); already in the graph via object_store and reqwest.
 bytes = { version = "1.12", optional = true }
