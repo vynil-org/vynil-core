@@ -105,7 +105,7 @@ Must:
     mais bloquées par une dépendance épinglée restent visibles (issue ouverte).
   Tenir `../dependabot.yml` (écosystèmes `cargo` et `github-actions`, hebdomadaire, groupe `kube-stack`).
   Prouver dans le job `feature-matrix`, par `cargo tree -e normal`, que `rhai` est absent du graphe de
-    chacune des features `http`, `query_client`, `prometheus`, `loki`, `feeds` et `diag` prise seule
+    chacune des features `http` et `diag` prise seule
     (`--no-default-features`, issues #70 et #78) : une porte qui compile ne le prouve pas. Un témoin
     positif (`http,rhai`, où `rhai` doit apparaître) garde la mesure contre un filtre devenu muet ; un
     échec de `cargo tree` fait échouer l'étape.
@@ -228,6 +228,8 @@ Tasks:
   [x] Ajouter au job `feature-matrix` l'étape `rhai absent des graphes sans script` (relevé en revue de
     #85). Jumelle de ../../vyvil-core.sdd (./AGENTS.md et agent `validator`) et de ../../tooling.sdd,
     cochée dans le même commit.
+  [x] Retirer de ./test.yml les entrées `feeds`, `prometheus`, `loki` (et `,rhai`) des jobs `test` et
+    `clippy`, et des boucles `rhai` absent. Jumelle de ../../vyvil-core.sdd.
 
 Scenario: PR sans approbation d'un autre owner
   Given une PR ouverte par l'un des deux owners, checks verts

@@ -26,12 +26,8 @@
 //! | `quantity` | ❌ | Kubernetes `Quantity` parser (`quantity::cpu_millis_of`, `quantity::memory_bytes_of`), exact arithmetic; its Rhai glue needs `rhai` too |
 //! | `password` | ❌ | Auto-wires `gen_password` / `gen_password_alphanum` into `new_bare` and registers the Handlebars helpers; the Rhai glue itself compiles under `rhai` alone (opt-in to avoid name collisions) |
 //! | `metadata` | ❌ | Rhai introspection metadata: `///` comments + parameter names on registered script functions, consumed by `gen_fn_signatures` / `gen_fn_metadata_to_json`. Implies `rhai` |
-//! | `rt` | ❌ | async → sync bridge `rt::block_on` for consumers; pulls `tokio`; does not imply `rhai` |
-//! | `query_client` | ❌ | Shared read kernel of the protocol clients (`query_client::QueryClient`, `QueryClientConfig`, `QueryError`, public types): host-configured client, bounded streaming reads, auto step, typed errors. Enabled by `prometheus` or `loki`, which imply it. Implies `http` and `rt`, not `rhai` — pure Rust (issue #78) |
-//! | `prometheus` | ❌ | Read connector for Prometheus-compatible APIs: the Rust core (`prometheus::PrometheusClient`, `prometheus::SeriesResult`) stands under `prometheus` alone; the Rhai face (`prometheus::prometheus_module`, the `to_rhai_map` conversions, `prometheus_mock::prometheus_mock_module`) needs `rhai` too. Implies `query_client` |
-//! | `loki` | ❌ | Read connector for Loki: the Rust core (`loki::LokiClient`, `loki::LogsResult`, `loki::Direction`) stands under `loki` alone; the Rhai face (`loki::loki_module`, the `to_rhai_map` conversions, `loki_mock::loki_mock_module`) needs `rhai` too. Same principle as `prometheus`, no shared code with it. Implies `query_client` |
+//! | `rt` | ❌ | async → sync bridge `rt::block_on` for consumers; `rt::Bridge` is its reusable twin, keeping one runtime across the executions of a single exchange; pulls `tokio`; does not imply `rhai` |
 //! | `diag` | ❌ | Read client of the vynil instances diagnostic API (`diag::DiagClient`, `diag::bearer_client`, host module `diag::diag_module` + `diag_mock`): the host provides the identity (the `kube::Client`), the script only queries; GET-only, bounded streaming reads, typed errors with stable codes. Implies `rt`; the host module `diag::diag_module` and the double `diag_mock` need `rhai` too — the Rust core (`diag::DiagClient`, `diag::bearer_client`) does not |
-//! | `feeds` | ❌ | RSS/Atom feed reading: the Rust core (`feeds::feed_read` / `feeds::feed_poll`, `feeds::FeedEntry` / `FeedCursor`, feed-rs based; async Rust client `feeds::FeedClient`) stands under `feeds` alone; the Rhai face (`feeds::feeds_rhai_register`, `feeds::feeds_module`, the `to_rhai_map` / `from_map` conversions, `feeds_mock::feeds_mock_module`) needs `rhai` too. Implies `http` and `rt`, not `rhai` — pure Rust (issue #78) |
 //!
 //! ```toml
 //! # default: Rhai + Handlebars + HTTP + crypto
@@ -85,12 +81,7 @@ assert_eq!(out, "Hello world!");
 //! `shell_*` (feature `shell`), and `Registry` (feature `oci`).
 //! Never injected by `new_bare`, even with every feature enabled: `s3_*`, `RestClient`
 //! and `k8s_*` are registered only on the caller's consent — `s3_rhai_register`,
-//! `http_rhai_register` and the `k8s_rhai_register` registrar. The same holds for the four
-//! `feeds_*` entry points (`feeds_rhai_register`, `feeds_module`, `feeds_mock_rhai_register`,
-//! `feeds_mock_module`, feature `feeds`) and for the `query` / `query_range` family served by
-//! the host modules of features `prometheus` and `loki` (`prometheus_module`, `loki_module`
-//! and their mock twins): the host registers those with `register_static_module`, under the
-//! name it chooses — never `new_bare`.
+//! `http_rhai_register` and the `k8s_rhai_register` registrar.
 //!
 //! Scripts also get `assert` and `import_run` / `import_template` shims for optional imports.
 //!
@@ -142,10 +133,8 @@ use thiserror::Error;
 /// Several Display texts embed a raw searchable code, frozen in the format string and exposed
 /// with no constant (settled decision): `KEY-ALGO-001` ([`Error::UnsupportedKeyAlgorithm`],
 /// ungated), `KEY-OPENSSL-001` (`Error::OpenSSL`, feature `crypto`), `CANCEL-001`
-/// ([`Error::Cancelled`], ungated), `QUERY-001` to `QUERY-009` (`Error::Query`, feature
-/// `query_client`, carried by `QueryError`'s own Display), `FEED-001` (`Error::FeedInvalid`,
-/// feature `feeds`), `FEED-002` (`Error::FeedCursor`, feature `feeds`), `S3-001` to `S3-004`
-/// (`Error::S3`, feature `s3`, carried by `S3Error`'s own Display), `DIAG-001` to `DIAG-007`
+/// ([`Error::Cancelled`], ungated), `S3-001` to `S3-004` (`Error::S3`, feature `s3`, carried by
+/// `S3Error`'s own Display), `DIAG-001` to `DIAG-007`
 /// and `DIAG-500` (`Error::Diag`, feature `diag`, errors of the diagnostic server) and
 /// `DIAGC-001` to `DIAGC-006` (client errors, raised before the server) — the two `diag`
 /// families carried by `DiagError`'s own Display. They are stable
@@ -184,15 +173,6 @@ pub enum Error {
     #[error("Reqwest error: {0}")]
     ReqwestError(#[from] reqwest::Error),
 
-    /// Failure of a protocol read client of the shared query kernel (feature `query_client`,
-    /// see [`query_client::QueryError`]). Its Display carries a stable code of its own,
-    /// `QUERY-001` to `QUERY-009` — like `KEY-ALGO-001` and `CANCEL-001`, a searchable
-    /// identifier — and never embeds a token or a credential-bearing URL (see `query_client.sdd`).
-    #[cfg(feature = "query_client")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "query_client")))]
-    #[error("{0}")]
-    Query(#[from] crate::query_client::QueryError),
-
     /// Failure of the diagnostic API client (feature `diag`, see [`diag::DiagError`] and
     /// `diag.sdd`). Its Display carries a stable code of its own — `DIAG-001` to `DIAG-007`
     /// and `DIAG-500` for the diagnostic server, `DIAGC-001` to `DIAGC-006` for the client —
@@ -210,22 +190,6 @@ pub enum Error {
     #[cfg_attr(docsrs, doc(cfg(feature = "s3")))]
     #[error("{0}")]
     S3(#[from] crate::s3::S3Error),
-
-    /// An invalid feed, or a response that is not a feed at all (feature `feeds`, see
-    /// `feeds.sdd`). Its Display carries the stable code `FEED-001` — like `KEY-ALGO-001`,
-    /// `CANCEL-001` and the `QUERY-0xx` family, a searchable identifier — and never a
-    /// credential-bearing URL.
-    #[cfg(feature = "feeds")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "feeds")))]
-    #[error("FEED-001 invalid feed: {0}")]
-    FeedInvalid(String),
-
-    /// A feed cursor of unknown version, or carrying a malformed field (feature `feeds`, see
-    /// `feeds.sdd`). Its Display carries the stable code `FEED-002`.
-    #[cfg(feature = "feeds")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "feeds")))]
-    #[error("FEED-002 invalid feed cursor: {0}")]
-    FeedCursor(String),
 
     /// JSON decoding of an HTTP body failed.
     #[error("Json decoding error: {0}")]
@@ -480,43 +444,6 @@ pub mod hbs;
 /// `oci`, `s3` and `k8s` modules and public for consumers; only compiled with the `rt` feature.
 pub mod rt;
 
-#[cfg(feature = "query_client")]
-#[cfg_attr(docsrs, doc(cfg(feature = "query_client")))]
-/// Shared read kernel of the Prometheus and Loki protocol clients ([`query_client::QueryClient`]):
-/// public types, host-configured client (the script never sets URL, tenant or token), bounded
-/// streaming reads, auto step and typed errors. Enabled by `prometheus` or `loki`, which imply it.
-pub mod query_client;
-
-#[cfg(feature = "prometheus")]
-#[cfg_attr(docsrs, doc(cfg(feature = "prometheus")))]
-/// Read connector for Prometheus-compatible APIs: the Rust core ([`prometheus::PrometheusClient`],
-/// [`prometheus::SeriesResult`]) stands under `prometheus` alone; the Rhai face (the host module
-/// `prometheus::prometheus_module`, compiled under `prometheus` AND `rhai` only) is a HOST module
-/// over the [`query_client`] kernel — the host configures the client and registers the module
-/// under the name it chooses; scripts only pass the query and the time range.
-pub mod prometheus;
-#[cfg(all(feature = "prometheus", feature = "rhai"))]
-#[cfg_attr(docsrs, doc(cfg(all(feature = "prometheus", feature = "rhai"))))]
-/// Fixture-driven double of the `prometheus` host module ([`prometheus_mock::prometheus_mock_module`]):
-/// same function names and same output shape, no network. Needs `prometheus` AND `rhai` — a
-/// Rhai-only test double; the Rust core of `prometheus` stands alone under `prometheus` only.
-pub mod prometheus_mock;
-
-#[cfg(feature = "loki")]
-#[cfg_attr(docsrs, doc(cfg(feature = "loki")))]
-/// Read connector for Loki: the Rust core ([`loki::LokiClient`], [`loki::LogsResult`]) stands
-/// under `loki` alone; the Rhai face (the host module `loki::loki_module`, compiled under `loki`
-/// AND `rhai` only) is a HOST module over the [`query_client`] kernel — the host configures the
-/// client and registers the module under the name it chooses; scripts only pass the LogQL query,
-/// the time range, the line limit and the direction.
-pub mod loki;
-#[cfg(all(feature = "loki", feature = "rhai"))]
-#[cfg_attr(docsrs, doc(cfg(all(feature = "loki", feature = "rhai"))))]
-/// Fixture-driven double of the `loki` host module ([`loki_mock::loki_mock_module`]): same
-/// function name and same output shape, no network. Needs `loki` AND `rhai` — a Rhai-only test
-/// double; the Rust core of `loki` stands alone under `loki` only.
-pub mod loki_mock;
-
 #[cfg(feature = "diag")]
 #[cfg_attr(docsrs, doc(cfg(feature = "diag")))]
 /// Read client of the vynil instances diagnostic API ([`diag::DiagClient`], [`diag::bearer_client`]):
@@ -531,22 +458,6 @@ pub mod diag;
 /// function name and same output shape, no network. Needs `diag` AND `rhai` — like the host
 /// module it doubles; the Rust kernel of `diag` stands alone under `diag` only.
 pub mod diag_mock;
-
-#[cfg(feature = "feeds")]
-#[cfg_attr(docsrs, doc(cfg(feature = "feeds")))]
-/// RSS/Atom feed reader: the Rust core ([`feeds::feed_read`] stateless, [`feeds::feed_poll`]
-/// with an opaque versioned cursor, the async client [`feeds::FeedClient`]) stands under
-/// `feeds` alone; the Rhai face (the registrar `feeds::feeds_rhai_register` and the twin
-/// `feeds::feeds_module`, compiled under `feeds` AND `rhai` only, issue #78) exposes the same
-/// semantics as script functions. Fetch goes through [`http::RestClient`], parsing through
-/// `feed-rs`; the module knows nothing of the caller's data model (feature `feeds`, issue #56).
-pub mod feeds;
-#[cfg(all(feature = "feeds", feature = "rhai"))]
-#[cfg_attr(docsrs, doc(cfg(all(feature = "feeds", feature = "rhai"))))]
-/// Fixture-driven double of the `feeds` module ([`feeds_mock::feeds_mock_module`]): same function
-/// names, simulated ETag / Last-Modified, no network and no `tokio`. Needs `feeds` AND `rhai` —
-/// a Rhai-only test double; the Rust core of `feeds` stands alone under `feeds` only.
-pub mod feeds_mock;
 
 #[cfg(feature = "http")]
 #[cfg_attr(docsrs, doc(cfg(feature = "http")))]
@@ -827,7 +738,7 @@ mod tests {
         use base64::Engine as _;
         let e = Error::MethodFailed("GET".to_string(), 503, "body".to_string());
         assert_eq!(e.http_body(), Some("body"));
-        // Les 15 autres variantes non gated (les 18 gated sont couvertes dans leurs modules
+        // Les 15 autres variantes non gated (les 15 gated sont couvertes dans leurs modules
         // `#[cfg(feature = ...)]`).
         let cases: Vec<Error> = vec![
             Error::SerializationError(serde_err()),
@@ -991,7 +902,7 @@ mod tests {
         );
     }
 
-    // ── Display exacts des 18 variantes gated, groupe par feature ──
+    // ── Display exacts des 15 variantes gated, groupe par feature ──
     #[cfg(feature = "hbs")]
     mod display_hbs {
         use super::Error;
@@ -1122,46 +1033,6 @@ mod tests {
         }
     }
 
-    // ── Display de la variante gated `query_client` (Scenario « erreurs typées » de
-    // query_client.sdd côté racine : Error::Query porte le Display de QueryError, codes
-    // QUERY-001..009 ; http_body = None) ──
-    #[cfg(feature = "query_client")]
-    mod display_query_client {
-        use super::Error;
-        use crate::query_client::QueryError;
-        use std::error::Error as _;
-
-        #[test]
-        fn display_query_carries_query_error_display_with_stable_code() {
-            let inner = QueryError::Timeout {
-                host: "mimir.example".to_string(),
-                path: "/prometheus/api/v1/query".to_string(),
-            };
-            let msg = inner.to_string();
-            assert!(
-                msg.starts_with("QUERY-001"),
-                "le Display de QueryError porte son code stable : {msg}"
-            );
-            let err = Error::Query(inner);
-            assert_eq!(
-                err.to_string(),
-                msg,
-                "Error::Query affiche le Display du QueryError brut"
-            );
-            assert_eq!(
-                err.source().map(ToString::to_string),
-                Some(msg),
-                "From alimente source()"
-            );
-        }
-
-        // http_body = None sur la variante gated `query_client`.
-        #[test]
-        fn http_body_is_none_for_query_error() {
-            assert_eq!(Error::Query(QueryError::Unauthorized).http_body(), None);
-        }
-    }
-
     // ── Display de la variante gated `diag` (côté racine : Error::Diag porte le Display de
     // DiagError, codes stables DIAG-001..007 + DIAG-500 serveur et DIAGC-001..006 client, avant
     // le serveur ; http_body = None) ──
@@ -1272,43 +1143,6 @@ mod tests {
         #[test]
         fn http_body_is_none_for_s3_variant() {
             assert_eq!(Error::S3(S3Error::Backend("x".to_string())).http_body(), None);
-        }
-    }
-
-    // ── Display des deux variantes gated `feeds` (issues #56 : FEED-001 / FEED-002, codes
-    // stables figés dans le format comme KEY-ALGO-001 et CANCEL-001 ; http_body = None) ──
-    #[cfg(feature = "feeds")]
-    mod display_feeds {
-        use super::Error;
-        use std::error::Error as _;
-
-        #[test]
-        fn display_feed_invalid_freezes_feed_001() {
-            let err = Error::FeedInvalid("no root element".to_string());
-            assert_eq!(
-                err.to_string(),
-                "FEED-001 invalid feed: no root element",
-                "FEED-001 est un identifiant stable congelé dans le Display"
-            );
-            assert!(err.source().is_none());
-        }
-
-        #[test]
-        fn display_feed_cursor_freezes_feed_002() {
-            let err = Error::FeedCursor("unknown version 2".to_string());
-            assert_eq!(
-                err.to_string(),
-                "FEED-002 invalid feed cursor: unknown version 2",
-                "FEED-002 est un identifiant stable congelé dans le Display"
-            );
-            assert!(err.source().is_none());
-        }
-
-        // http_body = None sur les deux variantes gated `feeds`.
-        #[test]
-        fn http_body_is_none_for_feeds_variants() {
-            assert_eq!(Error::FeedInvalid("x".to_string()).http_body(), None);
-            assert_eq!(Error::FeedCursor("x".to_string()).http_body(), None);
         }
     }
 

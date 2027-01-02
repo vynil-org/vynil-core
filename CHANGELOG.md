@@ -3,6 +3,35 @@
 All notable changes to `vynil-core` are documented here. The crate is pre-1.0: minor versions
 may break the public API, and every breaking change is listed explicitly.
 
+## 0.12.0 (unreleased)
+
+A breaking release: the protocol connectors removed from the crate.
+
+### Added
+
+- **`rt::Bridge`** (#92, #94): the reusable public async → sync bridge — same strategies,
+  same cancellation token and same errors as `rt::block_on`, but its temporary runtime is built
+  on the first execution and kept until the bridge is dropped, so the connection and the timer
+  of an exchange stay bound to the runtime that issued the request. `rt::block_on` is now its
+  single-use employment: one implementation of the strategies.
+
+### Removed
+
+- The `query_client`, `prometheus`, `loki` and `feeds` modules are removed, along with their
+  features (`query_client`, `prometheus`, `loki`, `feeds`), their mocks (`feeds_mock`,
+  `prometheus_mock`, `loki_mock`), their stable error codes (`QUERY-001` … `QUERY-009`,
+  `FEED-001`, `FEED-002`) and the error variants `Error::Query`, `Error::FeedInvalid` and
+  `Error::FeedCursor`. They live on in
+  [miryad-connectors](https://github.com/miryad-org/miryad-connectors).
+
+### Fixed
+
+- The `http` module never writes a full URL anymore (#93): every log it emits and every error
+  message it builds (`Error::ReqwestError` and `HTTP-GET-YAML-001` included) carries the
+  expurgated URL — scheme, host, port and path, without query, fragment or userinfo; an URL
+  that cannot be parsed, or without a host, is replaced by `<unparseable url>`. The request
+  sent is unchanged.
+
 ## 0.11.0
 
 A breaking release: the `diag` errors (#81), `k8s` for Rust code building or destructuring

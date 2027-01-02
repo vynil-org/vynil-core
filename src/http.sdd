@@ -113,6 +113,17 @@ Must:
     un double slash ; aucun contrôle de schéma sur baseurl) ; réappliquer À CHAQUE requête
     une CLONE de la map d'en-têtes via @reqwest::RequestBuilder::header sur chaque paire —
     ajout et non remplacement côté requête.
+  Ne jamais écrire une URL complète (issue vynil-org/vynil-core#93) : tout log émis par le module
+    et tout message d'erreur qu'il construit (dont @variant-Error::ReqwestError et
+    `HTTP-GET-YAML-001`) portent l'URL EXPURGÉE — schéma, hôte, port et chemin, sans query, fragment
+    ni userinfo — par une seule fonction `pub(crate)`. L'URL d'une @reqwest::Error est expurgée en
+    place (@reqwest::Error::url_mut) avant enveloppe : l'hôte qui a échoué reste lisible ; seule
+    une URL sans hôte, qu'aucun marqueur ne peut remplacer dans un champ @url::Url, est retirée
+    (@reqwest::Error::without_url). Dans un texte (log, message), une URL qui ne s'analyse pas, ou
+    sans hôte, est remplacée par `<unparseable url>`. Le double @crate::http_mock::RestClientMock
+    nomme un trou de fixture par le path sans query ni fragment. La
+    requête envoyée, elle, est inchangée. Hors contrat : un secret placé dans le CHEMIN reste
+    visible, et les logs propres à @reqwest ou @hyper ne sont pas maîtrisés.
   Contracter trois étages par verbe (labels @variant-Error::MethodFailed figés, verbe capitalisé) :
     `http_*` → @reqwest::Response sous @crate::Result, @variant-Error::ReqwestError —
     get/head compris, plus d'exception (la forme BRUT @reqwest::Error est morte : @reqwest::Error
@@ -317,7 +328,7 @@ Exposes:
     @crate::http::RestClient::add_header_bearer, @crate::http::RestClient::add_header_basic.
   @crate::http::RestClient::http_get_async — `pub async fn(&mut self, path: &str) ->
     @crate::Result<@reqwest::Response>`, porte `http` : le GET sans `rt::block_on`, base des clients
-    Rust async-first (./feeds.sdd) ; `http_get` en est l'enveloppe synchrone. Seul verbe asynchrone.
+    Rust async-first des consommateurs ; `http_get` en est l'enveloppe synchrone. Seul verbe asynchrone.
   Étages par verbe — `http_get`, `http_head` (@crate::Result de @reqwest::Response, comme les
     autres), `http_patch/http_put/http_post/http_delete` + @crate::http::RestClient::http_post_form
     (@std::primitive::slice de paires) + @crate::http::RestClient::http_delete_with_body ;
@@ -596,6 +607,8 @@ Tasks:
     assertions, plus aucun appel direct à `with_default`. Voir ./test_capture.sdd.
   [x] Découpler de `rhai` (issue #78) selon le premier `Must` : tests d'abord, les tests de script gatés
     sur `rhai`, le noyau testé sans lui. Jumelles : ../vyvil-core.sdd, ./lib.sdd, ../tooling.sdd.
+  [x] Expurger les URL des logs et des erreurs (issue vynil-org/vynil-core#93), tests d'abord depuis
+    le Scenario « ni les logs ni les erreurs ne portent la query ».
 
 Scenario: http par défaut mais jamais auto-wired
   Given la crate en default (`http` y est, ./Cargo.toml ligne 50) et un
@@ -684,6 +697,19 @@ Scenario: hors runtime multi-thread, jamais de panique tokio
   Then @variant-Error::Other `requires a multi-thread tokio runtime` est rendu
   When `post(...)` du mock dans le même contexte
   Then la fixture sort, sans @tokio ni @reqwest dans ./http_mock.rs
+
+Scenario: ni les logs ni les erreurs ne portent la query
+  Given un client de baseurl `http://user:motdepasse@<hôte>` et un path `x?token=secret#frag`
+  When chaque verbe est appelé sous @crate::test_capture::capture_events
+  Then les évènements portent `<hôte>/x` et aucun ne contient `secret`, `motdepasse` ni `frag`
+  When la connexion est refusée, ou @crate::http::http_get_yaml reçoit un 404
+  Then le message de l'erreur porte l'hôte et le chemin, et ni `secret` ni `motdepasse`
+  Given une baseurl qui ne s'analyse pas
+  Then le log porte `<unparseable url>`
+  Given la baseurl sans hôte `localhost:9` et le path `x?token=secret`
+  Then ni le log ni le message de l'erreur ne contiennent `secret`
+  Given un @crate::http_mock::RestClientMock sans fixture pour `x?token=secret#frag`
+  Then le message du trou de fixture porte `x` et ni `secret` ni `frag`
 
 Scenario: http_get_yaml parle bearer, basic, et scanne
   Given un @wiremock servant un YAML valide

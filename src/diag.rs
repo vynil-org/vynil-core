@@ -6,9 +6,8 @@
 //! stays entirely with kube (token rotation, exec, OIDC refresh).
 //!
 //! The transport is `kube::Client::send` (raw request: the aggregated API is not a CRD, a typed
-//! [`kube::Api`] makes no sense) — NOT the shared `crate::query_client` kernel (not compiled under
-//! this feature): same principles (byte ceiling, streamed reads, typed errors with stable codes,
-//! `truncated`), no shared code.
+//! [`kube::Api`] makes no sense): byte ceiling, streamed reads, typed errors with stable codes
+//! and a `truncated` flag.
 //!
 //! The script face (`crate::diag::diag_module`, compiled under `diag` AND `rhai` only)
 //! registers ONE function, `get_item(kind, namespace, name, item)`, over a host-built
@@ -992,8 +991,8 @@ mod script {
                 let mut counts = Map::new();
                 // `Dynamic::from` a une version inhérente générique (`T: Variant + Clone`) qui
                 // rangerait un `usize` brut en variante custom — invisible du script. Les comptages
-                // passent par `INT` (i64), comme `loki.rs` (saturation à `i64::MAX` : inatteignable
-                // en pratique, ces comptages viennent d'en-têtes décimaux).
+                // passent par `INT` (i64) (saturation à `i64::MAX` : inatteignable en pratique,
+                // ces comptages viennent d'en-têtes décimaux).
                 counts.insert(
                     "distinct".into(),
                     Dynamic::from(i64::try_from(redactions.distinct).unwrap_or(i64::MAX)),

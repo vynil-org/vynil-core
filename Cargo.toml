@@ -106,27 +106,6 @@ metadata = ["rhai", "rhai/metadata"]
 # it does not imply `rhai`, the bridge never touches Rhai types. `http`, `oci`, `s3` and `k8s`
 # depend on it instead of `tokio` directly.
 rt = ["dep:tokio"]
-# Shared read kernel for the Prometheus/Mimir and Loki connectors (src/query_client.rs, issue
-# vynil-org/vynil-core#57): public types, host-configured client, bounded streaming reads, auto
-# step and typed errors. Enabled by `prometheus` or `loki`, which imply it; the async Rust clients
-# `PrometheusClient` / `LokiClient` sit on top of it. The kernel is pure Rust (issue #78): this
-# feature does not imply `rhai` — the Rhai faces of the two connectors (`prometheus_module`,
-# `loki_module`, the `to_rhai_map` conversions and the two mocks) additionally need `rhai`. It
-# implies `http` (it builds an `http::RestClient` host-side) and `rt` (the streaming reads
-# bridge through `rt::block_on`).
-query_client = ["http", "rt"]
-# Read connector for Prometheus-compatible APIs (src/prometheus.rs + its mock, issue
-# vynil-org/vynil-core#57): a host module over the `query_client` kernel — the host configures
-# the client, the script only queries. The Rust core (`PrometheusClient`, `SeriesResult`) stands
-# under `prometheus` alone (issue #78); the Rhai face (`prometheus_module`, the `to_rhai_map`
-# conversions and `prometheus_mock`) additionally needs `rhai`; off `default`.
-prometheus = ["query_client"]
-# Read connector for Loki (src/loki.rs + its mock, issue vynil-org/vynil-core#57): a host module
-# over the `query_client` kernel, same principle as `prometheus` and no shared code with it (the
-# two features stay independent). Same split as `prometheus` (issue #78): the Rust core
-# (`LokiClient`, `LogsResult`, `Direction`) stands under `loki` alone, the Rhai face (`loki_module`,
-# the `to_rhai_map` conversions and `loki_mock`) additionally needs `rhai`; off `default`.
-loki = ["query_client"]
 # Read client for the vynil instances diagnostic API (src/diag.rs, issue #70). Principle: the
 # HOST provides the identity (the kube::Client it hands over), the script only queries — GET-only
 # over the aggregated API, bounded streaming reads, typed errors. The Rust core (`DiagClient`,
@@ -134,13 +113,6 @@ loki = ["query_client"]
 # feature does not imply it. The host module `diag::diag_module` and the double `diag_mock`
 # additionally need `rhai`. Off `default`.
 diag = ["dep:kube", "dep:k8s-openapi", "rt", "dep:http-body-util", "dep:secrecy"]
-# RSS/Atom feed reader (src/feeds.rs + its mock, issue vynil-org/vynil-core#56): stateless
-# `feed_read` and cursor-based `feed_poll` over feed-rs, fetched through `http::RestClient` and
-# bridged through `rt` (never tokio from a script). Same split as `prometheus` (issue #78): the
-# Rust core (`FeedClient`, `FeedEntry`, `FeedCursor`, `feed_read`, `feed_poll`) stands under
-# `feeds` alone; the Rhai face (`feeds_rhai_register`, `feeds_module`, the `to_rhai_map` /
-# `from_map` conversions and `feeds_mock`) additionally needs `rhai`; off `default`.
-feeds = ["dep:feed-rs", "http", "rt"]
 
 [dependencies]
 # Features par défaut de rhai CONSERVÉES (dont `ahash/runtime-rng`, seed de hachage tiré à l'exécution) :
@@ -206,10 +178,6 @@ object_store = { version = "0.14", features = ["aws"], optional = true }
 bytes = { version = "1.12", optional = true }
 flate2 = { version = "1.1.4", optional = true }
 tar = { version = "0.4.46", optional = true }
-# Atom / RSS 0.9x–2.0 / JSON Feed parser of the `feeds` module (src/feeds.rs, issue #56). Version
-# retained measured on crates.io at implementation time (2026-11-19, max stable 3.0.0), raised to 3.1 in 0.10.1:
-# from 3.1 the entry dates are `jiff` dates, which `src/feeds.rs` reads through their methods only.
-feed-rs = { version = "3.1", optional = true }
 
 [dev-dependencies]
 wiremock = "0.6"

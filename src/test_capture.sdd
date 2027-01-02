@@ -13,7 +13,7 @@ Owns:
 References:
   ./lib.rs — déclare `#[cfg(test)] mod test_capture;` (privé, sans gate de feature).
   ./tooling.sdd (../tooling.sdd) — ../clippy.toml interdit la pose directe d'un subscriber hors d'ici.
-  ./engine.sdd, ./hbs.sdd, ./k8s.sdd, ./feeds.sdd, ./http.sdd, ./shell.sdd — les consommateurs.
+  ./engine.sdd, ./hbs.sdd, ./k8s.sdd, ./http.sdd, ./shell.sdd — les consommateurs.
 
 Must:
   Exposer `capture_events(run)`, qui exécute la closure sous un subscriber de capture confiné au fil

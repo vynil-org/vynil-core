@@ -83,15 +83,9 @@ cargo test --no-default-features --features rhai,fs            # branche gated `
 cargo test --no-default-features --features rhai,password      # branche gated `password` des enregistrements de `new_bare`, idem
 cargo test --no-default-features --features rhai,quantity      # branche gated `quantity` des enregistrements de `new_bare`, idem
 cargo test --no-default-features --features rt                 # pont public `rt::block_on` sans `rhai` (issue #23), tests d'intégration hors crate
-cargo test --no-default-features --features feeds              # verrous du module `feeds` sous sa seule feature (graphe http+rt, noyau sans rhai)
-cargo test --no-default-features --features prometheus         # verrous `prometheus` + noyau `query_client` (pas de porte propre : cargo hack --each-feature)
-cargo test --no-default-features --features loki               # verrous `loki` + noyau `query_client`, idem
 cargo test --no-default-features --features diag,rhai       # face script + mock `diag`, noyau + `rhai`
 cargo test --no-default-features --features http
 cargo test --no-default-features --features http,rhai
-cargo test --no-default-features --features feeds,rhai
-cargo test --no-default-features --features prometheus,rhai
-cargo test --no-default-features --features loki,rhai
 cargo test --no-default-features --features diag               # verrous `diag` + noyau/`bearer_client`, graphe kube+rt, sans rhai
 cargo clippy --all-targets -- -D warnings              # harnais default, code de test inclus (zéro warning toléré)
 cargo clippy --no-default-features --features k8s --all-targets -- -D warnings
@@ -106,21 +100,15 @@ cargo clippy --no-default-features --features rhai,fs --all-targets -- -D warnin
 cargo clippy --no-default-features --features rhai,password --all-targets -- -D warnings
 cargo clippy --no-default-features --features rhai,quantity --all-targets -- -D warnings
 cargo clippy --no-default-features --features rt --all-targets -- -D warnings
-cargo clippy --no-default-features --features feeds --all-targets -- -D warnings
-cargo clippy --no-default-features --features prometheus --all-targets -- -D warnings
-cargo clippy --no-default-features --features loki --all-targets -- -D warnings
 cargo clippy --no-default-features --features diag --all-targets -- -D warnings
 cargo clippy --no-default-features --features diag,rhai --all-targets -- -D warnings
 cargo clippy --no-default-features --features http --all-targets -- -D warnings
 cargo clippy --no-default-features --features http,rhai --all-targets -- -D warnings
-cargo clippy --no-default-features --features feeds,rhai --all-targets -- -D warnings
-cargo clippy --no-default-features --features prometheus,rhai --all-targets -- -D warnings
-cargo clippy --no-default-features --features loki,rhai --all-targets -- -D warnings
 cargo clippy --all-features --all-targets -- -D warnings
 cargo hack check --each-feature --no-dev-deps             # matrice chaque feature isolée
 cargo hack clippy --each-feature --no-dev-deps -- -D warnings
 # `rhai` absent des graphes sans script : la boucle ne doit afficher aucun « ÉCHEC »
-for f in http query_client prometheus loki feeds diag; do cargo tree -e normal -i rhai --no-default-features --features "$f" >/dev/null 2>&1 && echo "ÉCHEC : rhai dans $f"; done
+for f in http diag; do cargo tree -e normal -i rhai --no-default-features --features "$f" >/dev/null 2>&1 && echo "ÉCHEC : rhai dans $f"; done
 cargo +nightly fmt -- --check                         # voir rustfmt.toml
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps                  # lints rustdoc, default
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features   # lints rustdoc, toutes features
@@ -136,12 +124,12 @@ compilent et lintent chaque feature isolée (y compris `fs`, `shell`, `password`
 `http`, `hbs-scripting`…), là où la liste explicite ci-dessus ne nomme que des combinaisons à
 verrou désigné — toute feature qu'aucun verrou nommé ne désigne n'est jouée que par elle.
 Elles **ne remplacent pas** les combinaisons explicites qui portent un sens (`k8s,oci,s3`,
-`--all-features`, `crypto`, `rhai`, `hbs,crypto`, `rhai,shell`, `rhai,fs`, `rhai,password`, `rhai,quantity`, `feeds`, `prometheus`, `loki`, `diag`, `diag,rhai`, `http`, `http,rhai`, `feeds,rhai`, `prometheus,rhai`, `loki,rhai`), qui restent en plus (voir `tooling.sdd`) :
+`--all-features`, `crypto`, `rhai`, `hbs,crypto`, `rhai,shell`, `rhai,fs`, `rhai,password`, `rhai,quantity`, `diag`, `diag,rhai`, `http`, `http,rhai`), qui restent en plus (voir `tooling.sdd`) :
 une porte qui n'existe que parce qu'un verrou précis n'y tourne pas se nomme dans la liste, elle
 ne se déduit pas de `--each-feature` qui ne fait que compiler.
 
 Contraintes de features à préserver (voir racine `vyvil-core.sdd`) : `k8s`/`oci`/`s3`
-impliquent `rhai` (leurs types cœur sont des API Rhai directes), `http` et les clients de protocole
+impliquent `rhai` (leurs types cœur sont des API Rhai directes), `http`
 non (issue #78 : la face script demande `<feature>` + `rhai`) ; `rt` n'implique PAS `rhai` (le
 pont `rt::block_on`, public, tire `tokio` seul) et `http`/`oci`/`s3`/`k8s` dépendent de `rt`
 au lieu de `dep:tokio` ; `hbs-scripting` doit rester

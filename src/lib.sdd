@@ -13,7 +13,7 @@ Owns:
   ./lib.rs
 
 References:
-  ./vyvil-core.sdd — graphe de features (`k8s`/`oci`/`s3` impliquent `rhai`, pas `http` ni les clients de protocole,
+  ./vyvil-core.sdd — graphe de features (`k8s`/`oci`/`s3` impliquent `rhai`, pas `http`,
     `hbs-scripting` isolable), frontières de crate (aucun client_name par défaut, aucune
     CRD, aucune dépendance à vynil/kuberest/kydah) ;
   ./tooling.sdd — harnais `[lints]` de ../Cargo.toml et l'exemption `cfg(test)` portée par
@@ -24,8 +24,7 @@ References:
     @struct-HandleBars et le module privé ./hbs_json ; ./k8s.sdd — @fn-update_cache ;
   ./chrono.sdd, ./hashes.sdd, ./password.sdd, ./yaml.sdd, ./key.sdd, ./glob.sdd, ./http.sdd
     (avec son mock ./http_mock.sdd via ./http.sdd), ./oci.sdd, ./s3.sdd, ./shell.sdd,
-    ./feeds.sdd (avec son mock ./feeds_mock.sdd via ./feeds.sdd), ./query_client.sdd,
-    ./prometheus.sdd, ./loki.sdd et ./diag.sdd (avec leurs mocks via leurs specs) — tous
+    ./diag.sdd (avec son mock via sa spec) — tous
     déclarés ici ;
   ../Cargo.toml — la table `default` (http/crypto/rhai/hbs/hbs-scripting) ; toutes les
     features du manifest, chacune énumérée dans la table de doc des features de ./lib.rs avec
@@ -37,7 +36,7 @@ Must:
     texte vient des attributs `#[error(...)]`, et @core::error::Error::source est alimenté
     par les seuls `#[from]`/`#[source]`. L'enum compile et reste stable à
     `--no-default-features`.
-  34 variantes (tuple, sauf les unités), champs publics accessibles par déstructuration : 16 non gated, 18
+  31 variantes (tuple, sauf les unités), champs publics accessibles par déstructuration : 16 non gated, 15
     gated chacune avec `#[cfg(feature = ...)]` + `#[cfg_attr(docsrs, doc(cfg(...)))]`.
   Display exacts, contrats caractère par caractère — variantes NON gated (compilées même
     sans aucune feature) :
@@ -72,9 +71,8 @@ Must:
       figé dans le format comme `KEY-ALGO-001` et `KEY-OPENSSL-001` (décision actée, revue de la
       PR #24 ; issue #23) ;
     @variant-Error::Other — @std::string::String — fourre-tout — `Error: {0}`.
-  Display exacts des variantes gated de l'historique (feature → variantes → texte) — les trois
-    variantes des clients de protocole sont contractées au paragraphe « Variantes des clients de
-    protocole » ci-dessous, et celle du client S3 au paragraphe de la tâche « Variante d'erreur du client S3 » :
+  Display exacts des variantes gated de l'historique (feature → variantes → texte) — la
+    variante du client S3 est contractée au paragraphe de la tâche « Variante d'erreur du client S3 » :
     `hbs` → @variant-Error::HbsTemplateError `Registering template failed with error: {0}`,
       @variant-Error::HbsRenderError `Renderer error: {0}` ;
     `rhai` → @variant-Error::RhaiError portant @std::boxed::Box de @rhai::EvalAltResult —
@@ -102,16 +100,6 @@ Must:
     `KEY-OPENSSL-001` (crypto) — gelés dans le Display : ce sont des identifiants stables
     faits pour être recherchés par les consommateurs, contrat d'API dit dans la rustdoc de
     @variant-Error, sans constante nécessaire (décision actée).
-  Variantes des clients de protocole (issues vynil-org/vynil-core#56 et #57, chacune gated avec
-    `#[cfg(feature = ...)]` + `#[cfg_attr(docsrs, doc(cfg(...)))]`, comprises dans le décompte
-    gated ci-dessus) : `feeds` →
-    @variant-Error::FeedInvalid — @std::string::String — `FEED-001 invalid feed: {0}` (flux invalide ou
-    réponse non-XML) et @variant-Error::FeedCursor — @std::string::String — `FEED-002 invalid feed
-    cursor: {0}` (curseur de version inconnue ou mal formé) ; `query_client` → @variant-Error::Query —
-    `#[from]` @crate::query_client::QueryError — `{0}`, dont le `Display` porte lui-même un code stable
-    `QUERY-001` à `QUERY-009` (./query_client.sdd), sans jamais embarquer de jeton ni d'URL à
-    identifiants. `FEED-001`, `FEED-002` et `QUERY-0xx` sont des identifiants stables, figés dans le
-    format comme `KEY-ALGO-001` et `CANCEL-001`.
   @fn-error_chain (non gated, `#[must_use]` — fonction pure comme ses deux fabriques) : part de
     l'@core::fmt::Display de l'erreur extérieure, puis remonte @core::error::Error::source de
     l'extérieur vers la racine en joignant chaque niveau par le séparateur `": "` (jamais
@@ -145,10 +133,8 @@ Must:
     #23 : le pont async → sync de ./rt.sdd, PUBLIC depuis cette issue, avec sa clause `doc(cfg)` et
     une ligne de rustdoc). Les quatre features réseau (`http`, `oci`, `s3`, `k8s`) activent `rt`,
     donc le module reste compilé là où il l'était : un seul gate `rt` et plus un `any(...)`.
-    Modules des clients de protocole, publics, chacun avec sa clause `doc(cfg)` : @crate::feeds et
-    @crate::feeds_mock (`feeds`) ; @crate::query_client (`query_client`, feature interne) ;
-    @crate::prometheus et @crate::prometheus_mock (`prometheus`) ; @crate::loki et @crate::loki_mock
-    (`loki`) ; @crate::diag et @crate::diag_mock (`diag`, issue #70, client de lecture de l'API de diagnostic
+    Module de client de lecture, public, avec sa clause `doc(cfg)` : @crate::diag et
+    @crate::diag_mock (`diag`, issue #70, client de lecture de l'API de diagnostic
     des instances vynil). Les `*_mock` de ces features sont publics hors `cfg(test)` comme les trois autres.
   Les trois modules `*_mock` sont PUBLICS hors `cfg(test)` : façade livrée volontairement aux
     tests des consommateurs (vynil s'appuie sur `oci_mock` et `k8s_mock`) — décision actée ;
@@ -199,10 +185,9 @@ Must not:
     ./tooling.sdd les détient.
   Encoder un gate croisé `cfg(all(feature = ...))` dans une déclaration de module, de
     variante ou de fonction : les implications `k8s`/`oci`/`s3` ⇒ `rhai` sont portées par
-    ../Cargo.toml seul. Seules exceptions de déclaration : les doubles Rhai `diag_mock`, `http_mock`,
-    `prometheus_mock`, `loki_mock` et `feeds_mock`, chacun sous `cfg(all(feature = "<feature>",
-    feature = "rhai"))`, car ni `diag` (#70), ni `http`, `prometheus`, `loki`, `feeds` (#78)
-    n'impliquent `rhai`. Le doctest « Quick start » de la doc de crate est la seule occurrence
+    ../Cargo.toml seul. Seules exceptions de déclaration : les doubles Rhai `diag_mock` et
+    `http_mock`, chacun sous `cfg(all(feature = "<feature>", feature = "rhai"))`, car ni `diag` (#70)
+    ni `http` (#78) n'impliquent `rhai`. Le doctest « Quick start » de la doc de crate est la seule occurrence
     admise d'un gate croisé `all(...)` porté par la racine elle-même. Ce gate s'exprime par un
     `#![cfg_attr(all(feature = "rhai", feature = "hbs"), doc = ...)]` à la racine — aucun attribut
     de codeblock n'est capable de porter un `cfg`, et `cfg(...)` dans la liste d'attributs d'une
@@ -222,12 +207,12 @@ Depends on:
     @fn-error_chain.
 
 Exposes:
-  API racine sous features par défaut : @variant-Error (34 variantes, dont 16 sans gate),
+  API racine sous features par défaut : @variant-Error (31 variantes, dont 16 sans gate),
     @type-Result, @type-RhaiRes (rhai), @fn-error_chain, @fn-rhai_err, @fn-rhai_err_str
     (rhai), @fn-client_name_is_set, @fn-get_client_name, @fn-set_client_name,
     @struct-Semver, @struct-Script (rhai), @struct-HandleBars (hbs) ; + @fn-update_cache
     seulement sous `k8s`.
-  28 modules publics (7 sans gate + 21 gated), dont les trois mock http_mock/oci_mock/
+  23 modules publics, dont les trois mock http_mock/oci_mock/
     k8s_mock publics hors `cfg(test)` ; un seul module privé : @crate::hbs_json.
 
 Accepts:
@@ -251,8 +236,8 @@ Raises:
     contractés chez eux.
 
 Handles:
-  Rien à la racine : pas de catch, pas de conversion implicite au-delà des 23
-    @core::convert::From dérivés par thiserror (7 non gated, 16 gated).
+  Rien à la racine : pas de catch, pas de conversion implicite au-delà des 22
+    @core::convert::From dérivés par thiserror (7 non gated, 15 gated).
 
 Tasks:
   [x] Déclarer les modules et variantes des clients de protocole (issues #56 et #57) : dans ./lib.rs,
@@ -283,7 +268,7 @@ Tasks:
     @fn-error_chain (chaîne pleine trois niveaux, effondrement du doublon verbatim, feuille
     seule, absence de faux positif sur cause distincte, terminaison cyclique bornée, plafond de
     32 sources avec « … ») qui verrouillent les cinq Scenario de la fonction. Couverts depuis :
-    les Display (assertions de texte des 16 non gated et des 18 gated, dans les modules
+    les Display (assertions de texte des 16 non gated et des 15 gated, dans les modules
     `display_*` gated exécutés sur chaque porte de la batterie), la surface compilable à
     `--no-default-features` (module de test `surface_without_features`, gate `not(rhai)`, avec
     @variant-Error::RawHTTP et @variant-Error::UnsupportedMethod sans la feature `http`), le 3ᵉ champ caché
@@ -435,6 +420,10 @@ Tasks:
     ./test_capture.rs » de ./test_capture.sdd.
   [x] Issue #78 : gates des mocks `http_mock`, `prometheus_mock`, `loki_mock`, `feeds_mock` sur leur feature ET
     `rhai`, table de doc des features de ./lib.rs à jour.
+  [x] Retirer de ./lib.rs les modules `query_client`, `prometheus`, `loki`, `feeds` et leurs doubles,
+    les variantes `Query`, `FeedInvalid`, `FeedCursor` avec leurs tests, et toute mention dans la doc
+    de crate (table des features, codes stables, décomptes de variantes). Jumelle de
+    ../vyvil-core.sdd.
 
 Scenario: error_chain remonte la source de l'extérieur vers la racine
   Given une erreur à trois niveaux calquée sur un échec DNS reqwest
