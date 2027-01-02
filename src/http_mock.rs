@@ -45,6 +45,15 @@ pub struct RestClientMock {
     baseurl: String,
     mocks: Vec<HttpMockItem>,
 }
+
+/// Path named by a fixture-hole message: the passed path WITHOUT query nor fragment
+/// (issue #93, `http.sdd` — « Le double `RestClientMock` nomme un trou de fixture par
+/// le path sans query ni fragment »). String-level cut, no URL parsing: the mock never
+/// touches the network, and the matching itself stays on the raw passed path (§Must).
+fn hole_path(path: &str) -> &str {
+    path.split(['#', '?']).next().unwrap_or(path)
+}
+
 impl RestClientMock {
     /// Creates a mock client for `base` answering from `mocks` (first match wins).
     #[must_use]
@@ -96,7 +105,7 @@ impl RestClientMock {
             .filter(|m| m.method == HttpMethod::Get && m.path == path)
             .collect();
         if found.is_empty() {
-            Err(format!("Failed to find GET {path} in the Mock database").into())
+            Err(format!("Failed to find GET {} in the Mock database", hole_path(&path)).into())
         } else {
             Ok(found[0].clone().return_obj)
         }
@@ -117,7 +126,7 @@ impl RestClientMock {
             .filter(|m| m.method == HttpMethod::Head && m.path == path)
             .collect();
         if found.is_empty() {
-            Err(format!("Failed to find HEAD {path} in the Mock database").into())
+            Err(format!("Failed to find HEAD {} in the Mock database", hole_path(&path)).into())
         } else {
             Ok(found[0].clone().return_obj)
         }
@@ -138,7 +147,7 @@ impl RestClientMock {
             .filter(|m| m.method == HttpMethod::Patch && m.path == path)
             .collect();
         if found.is_empty() {
-            Err(format!("Failed to find PATCH {path} in the Mock database").into())
+            Err(format!("Failed to find PATCH {} in the Mock database", hole_path(&path)).into())
         } else {
             Ok(found[0].clone().return_obj)
         }
@@ -159,7 +168,7 @@ impl RestClientMock {
             .filter(|m| m.method == HttpMethod::Put && m.path == path)
             .collect();
         if found.is_empty() {
-            Err(format!("Failed to find PUT {path} in the Mock database").into())
+            Err(format!("Failed to find PUT {} in the Mock database", hole_path(&path)).into())
         } else {
             Ok(found[0].clone().return_obj)
         }
@@ -180,7 +189,7 @@ impl RestClientMock {
             .filter(|m| m.method == HttpMethod::Post && m.path == path)
             .collect();
         if found.is_empty() {
-            Err(format!("Failed to find POST {path} in the Mock database").into())
+            Err(format!("Failed to find POST {} in the Mock database", hole_path(&path)).into())
         } else {
             Ok(found[0].clone().return_obj)
         }
@@ -201,7 +210,7 @@ impl RestClientMock {
             .filter(|m| m.method == HttpMethod::Post && m.path == path)
             .collect();
         if found.is_empty() {
-            Err(format!("Failed to find POST {path} in the Mock database").into())
+            Err(format!("Failed to find POST {} in the Mock database", hole_path(&path)).into())
         } else {
             Ok(found[0].clone().return_obj)
         }
@@ -222,7 +231,7 @@ impl RestClientMock {
             .filter(|m| m.method == HttpMethod::Delete && m.path == path)
             .collect();
         if found.is_empty() {
-            Err(format!("Failed to find DELETE {path} in the Mock database").into())
+            Err(format!("Failed to find DELETE {} in the Mock database", hole_path(&path)).into())
         } else {
             Ok(found[0].clone().return_obj)
         }
@@ -243,7 +252,7 @@ impl RestClientMock {
             .filter(|m| m.method == HttpMethod::Delete && m.path == path)
             .collect();
         if found.is_empty() {
-            Err(format!("Failed to find DELETE {path} in the Mock database").into())
+            Err(format!("Failed to find DELETE {} in the Mock database", hole_path(&path)).into())
         } else {
             Ok(found[0].clone().return_obj)
         }
@@ -567,6 +576,49 @@ mod tests {
                 err.to_string()
                     .contains(&format!("Failed to find {verb} /b in the Mock database")),
                 "texte exact verrouillé pour le verbe {verb}, obtenu : {err}"
+            );
+        }
+    }
+
+    // Scenario « ni les logs ni les erreurs ne portent la query » (trou de fixture,
+    // issue #93) : le message du trou nomme le path SANS query ni fragment — pour
+    // les HUIT verbes, `post_form` et `delete_with_body` compris. Le matching, lui,
+    // reste l'égalité stricte sur le path passé tel quel (§Must, §Accepts).
+    #[test]
+    fn fixture_hole_message_omits_query_and_fragment_for_every_verb() {
+        let mut mock = RestClientMock::new("http://base.example", vec![]);
+        let cases: Vec<(&str, RhaiRes<Map>)> = vec![
+            ("GET", mock.get("x?token=secret#frag".to_string())),
+            ("HEAD", mock.head("x?token=secret#frag".to_string())),
+            (
+                "PATCH",
+                mock.patch("x?token=secret#frag".to_string(), Dynamic::UNIT),
+            ),
+            ("PUT", mock.put("x?token=secret#frag".to_string(), Dynamic::UNIT)),
+            (
+                "POST",
+                mock.post("x?token=secret#frag".to_string(), Dynamic::UNIT),
+            ),
+            (
+                "POST",
+                mock.post_form("x?token=secret#frag".to_string(), Map::new()),
+            ),
+            ("DELETE", mock.delete("x?token=secret#frag".to_string())),
+            (
+                "DELETE",
+                mock.delete_with_body("x?token=secret#frag".to_string(), Dynamic::UNIT),
+            ),
+        ];
+        for (verb, out) in cases {
+            let err = out.expect_err("aucune fixture pour ce path");
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&format!("Failed to find {verb} x in the Mock database")),
+                "le trou porte le path sans query ni fragment pour {verb}, obtenu : {err}"
+            );
+            assert!(
+                !msg.contains("secret") && !msg.contains("frag"),
+                "ni la query ni le fragment ne portent le message du trou : {err}"
             );
         }
     }

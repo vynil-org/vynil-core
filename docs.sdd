@@ -284,6 +284,9 @@ Tasks:
     plus `rhai`, et que la face script le demande.
   [x] Issue #78 (relevé en revue de #85) : les sections 17 et 18 de ./docs/rhai_helpers.md ne disent plus
     que `prometheus` et `loki` impliquent `rhai`.
+  [x] Retirer de ./README.md et des trois pages de ./docs/ les modules `query_client`, `prometheus`,
+    `loki`, `feeds`, leurs doubles, leurs codes `QUERY-00x` / `FEED-00x`, et signaler dans
+    ./README.md qu'ils vivent dans `miryad-connectors` depuis la 0.12. Jumelle de ./vyvil-core.sdd.
 
 Done when:
   Les trois pages et ./README.md ne contiennent plus une phrase contredisant la spec d'un module,

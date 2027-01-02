@@ -1,14 +1,12 @@
 # Mocking
 
-`vynil-core` ships a Rhai test double for each of its seven network/cluster-facing modules: HTTP,
-`k8s`, OCI, `feeds`, `prometheus`, `loki` and `diag`. Each mock re-registers (mostly) the same Rhai type
+`vynil-core` ships a Rhai test double for each of its four network/cluster-facing modules: HTTP,
+`k8s`, OCI and `diag`. Each mock re-registers (mostly) the same Rhai type
 and function names as its real
 counterpart, in place of a live network call or cluster — `http_mock` and `k8s_mock` are backed by
 in-memory fixtures; `oci_mock` has no fixtures at all, every method returning a fixed canned value
-(section 3); `feeds_mock` serves feed bodies from fixtures with ETag / Last-Modified SIMULATED
-(section 4); `prometheus_mock` and `loki_mock` answer from fixtures keyed by query expression,
-with no configuration seen by the double or the script (sections 5, 6); `diag_mock` serves
-responses — or errors — from fixtures keyed by kind / namespace / name / item (section 7) — so a script written
+(section 3); `diag_mock` serves
+responses — or errors — from fixtures keyed by kind / namespace / name / item (section 4) — so a script written
 against the real API can run against a mock in a unit test with
 little or no change. There is no Handlebars equivalent; mocking only applies to the Rhai side.
 
@@ -31,9 +29,6 @@ vynil_core::k8s_mock::k8s_mock_rhai_register(&mut script.engine, mocks.clone(), 
 
 #[cfg(feature = "oci")]
 vynil_core::oci_mock::oci_mock_rhai_register(&mut script.engine);
-
-#[cfg(feature = "feeds")]
-vynil_core::feeds_mock::feeds_mock_rhai_register(&mut script.engine, my_feed_fixtures);
 ```
 
 A given `Engine` should get *either* the real registration *or* the mock one for a given module,
@@ -56,24 +51,21 @@ script.engine.register_static_module("k8s", vynil_core::k8s_mock::k8s_mock_modul
 
 #[cfg(feature = "oci")]
 script.engine.register_static_module("oci", vynil_core::oci_mock::oci_mock_module());
-
-#[cfg(feature = "feeds")]
-script.engine.register_static_module("feeds", vynil_core::feeds_mock::feeds_mock_module(my_feed_fixtures));
 ```
 
-Registered under the name of the *real* module (`http`, `k8s`, `oci`, `feeds`), the twin takes its place:
+Registered under the name of the *real* module (`http`, `k8s`, `oci`), the twin takes its place:
 free functions carry the real twin's short, qualified names (`http::new_client`,
 `k8s::resource`, `k8s::new_raw`, `k8s::update_crd_cache`, `oci::new_registry`,
-`oci::get_auth_from_file`, `feeds::read`, `feeds::poll`), and methods keep their names — see the
+`oci::get_auth_from_file`), and methods keep their names — see the
 naming rule in
 [rhai_helpers.md](rhai_helpers.md). The criterion is that **one and the same script, written in
 qualified names, runs unmodified under the real module and under its double**: the production
-engine gets `http_module` / `k8s_module` / `oci_module` / `feeds_module`, the test engine gets
-`httpmock_module` / `k8s_mock_module` / `oci_mock_module` / `feeds_mock_module`, and the `.rhai`
-source is untouched. The same criterion holds for the three host-module doubles,
-`prometheus_mock_module`, `loki_mock_module` and `diag_mock_module` (sections 5, 6, 7): they are modules only — no
-registrar, mirroring the host-module shape of the real modules — registered under the name the
-host chose for `prometheus_module` / `loki_module` / `diag_module`.
+engine gets `http_module` / `k8s_module` / `oci_module`, the test engine gets
+`httpmock_module` / `k8s_mock_module` / `oci_mock_module`, and the `.rhai`
+source is untouched. The same criterion holds for the host-module double
+`diag_mock_module` (section 4): it is a module only — no
+registrar, mirroring the host-module shape of the real module — registered under the name the
+host chose for `diag_module`.
 
 The one exception is the accepted holes of the `http` double: `http::get_yaml`,
 `http::json_subset` and `http::json_equal` are **not** registered by `httpmock_module`
@@ -243,115 +235,7 @@ twin the names are the same as under the registrar, qualified: `oci::new_registr
 
 ---
 
-## 4. `feeds_mock` — features `feeds` + `rhai`
-
-```rust
-pub fn feeds_mock_rhai_register(engine: &mut Engine, fixtures: Vec<FeedFixture>)
-
-// module twin
-pub fn feeds_mock_module(fixtures: Vec<FeedFixture>) -> Module
-```
-
-Fixtures, supplied up front:
-
-```rust
-pub struct FeedFixture {
-    pub url: String,                      // the exact URL this fixture answers (requested as-is)
-    pub body: String,                     // real Atom / RSS / JSON Feed text
-    pub etag: Option<String>,             // simulated ETag
-    pub last_modified: Option<String>,    // simulated Last-Modified
-}
-```
-
-### Registered surface
-
-The same script functions as the real module, on both paths — global `feed_read` / `feed_poll`
-under the registrar, short qualified `feeds::read` / `feeds::poll` under the twin registered as
-`feeds` — with the same accepted argument forms and the same `{entries, cursor, status}` output.
-Entry normalization, guid derivation and the cursor semantics are the real module's code (one
-shared registration list over the same kernel): the double changes only where the bytes come from.
-The criterion holds: one and the same script in qualified names runs unchanged under the real
-module and under this double.
-
-### Gaps vs. the real module
-
-- ETag and `Last-Modified` are **SIMULATED**, no network and no `tokio`: a second pass replaying
-  the cursor the double returned answers `not_modified` with the cursor unchanged (a fixture
-  without validators is always served whole).
-- The fixture whose `url` matches first wins; a URL with no fixture fails as a typed error naming
-  the URL queried.
-- The feed `body` is parsed exactly like the live fetch (same parser, same `FeedEntry` shape), so
-  fixture streams exercise the real normalization.
-
----
-
-## 5. `prometheus_mock` — features `prometheus` + `rhai`
-
-```rust
-pub fn prometheus_mock_module(fixtures: Vec<PrometheusFixture>) -> Module
-
-pub struct PrometheusFixture {
-    pub expression: String,      // the query string this entry matches, against the script's `expr`
-    pub response: SeriesResult,  // the normalized response served for it
-}
-```
-
-A module-only double — the real `prometheus` module has no registrar either — so register it under
-the same name the host uses for `prometheus_module`, in place of it.
-
-### Registered surface
-
-The same two functions, `query` and `query_range`, with the same names, the same accepted time
-forms, and the same normalized output shape `{ series: [{ labels, points: [[t, v]] }], truncated
-}` — including holes rendered as `()`. One and the same script in qualified names (say
-`metrics::query_range("up", s, e, "1m")`) runs unchanged under the real module and under this
-double, and returns the same form.
-
-### Gaps vs. the real module
-
-- Responses come from **fixtures keyed by expression** (exact match, first entry wins); an unknown
-  expression fails as a script error. The `time`/`start`/`end`/`step` arguments are accepted but
-  not applied — the fixture table, not the time range, decides the answer.
-- The configuration is invisible: like the real host module (and the script through it), the
-  double sees no URL, no tenant and no token — and no network and no `tokio` are ever touched, so
-  ceiling, timeout and streaming behaviour of the kernel are not exercised under the double.
-
----
-
-## 6. `loki_mock` — features `loki` + `rhai`
-
-```rust
-pub fn loki_mock_module(fixtures: Vec<LokiFixture>) -> Module
-
-pub struct LokiFixture {
-    pub expression: String,     // the LogQL query this entry matches, against the script's `expr`
-    pub response: LogsResult,   // the normalized response served for it
-}
-```
-
-A module-only double (no registrar on either side): register it under the name the host chose for
-`loki_module`.
-
-### Registered surface
-
-The same single function, `query_range`, with the same name, the same accepted argument forms and
-the same normalized output shape `{ streams: [{ labels, lines: [[t, text]] }], truncated }`. One
-and the same script in qualified names (`logs::query_range(...)`) runs unchanged under the real
-module and under this double, and returns the same form.
-
-### Gaps vs. the real module
-
-- Responses come from **fixtures keyed by LogQL expression** (exact match, first entry wins); an
-  unknown expression fails as a script error. The `start`/`end`/`limit`/`direction` arguments are
-  accepted but not applied — the fixture table decides the answer, so a fixture carries its lines
-  as-is.
-- The configuration is invisible: no URL, no tenant, no token — and no network and no `tokio` are
-  ever touched, so the `max_lines` capping, byte ceilings and streaming of the kernel are not
-  exercised under the double.
-
----
-
-## 7. `diag_mock` — feature `diag` (needs `diag` and `rhai`)
+## 4. `diag_mock` — feature `diag` (needs `diag` and `rhai`)
 
 ```rust
 pub fn diag_mock_module(fixtures: Vec<DiagFixture>) -> Module

@@ -112,7 +112,7 @@ Must:
     la matrice de jobs de
     ./.github/workflows/test.yml, en lockstep (./vyvil-core.sdd).
   Mesurer par `cargo tree -e normal -i rhai` que `rhai` est absent du graphe de chacune des features
-    `http`, `query_client`, `prometheus`, `loki`, `feeds` et `diag` prise seule (issues #70 et #78) : la mesure
+    `http` et `diag` prise seule (issues #70 et #78) : la mesure
     figure dans la batterie de l'agent `validator`, dans ./AGENTS.md et dans ./.github/workflows/test.yml,
     en lockstep (./vyvil-core.sdd).
   Compiler et linter chaque feature isolément par une règle, non par une liste manuelle :
@@ -121,7 +121,7 @@ Must:
     sans `rhai`…) soit compilé seul par au moins une commande et que l'invariant d'isolabilité
     de `hbs` (racine `vyvil-core.sdd`) soit vérifié. Les combinaisons explicites qui portent un
     sens (`k8s,oci,s3`, `--all-features`, `crypto`, `rhai`, `hbs,crypto`, `rhai,shell`,
-    `rhai,fs`, `rhai,password`, `feeds`, `prometheus`, `loki`, `diag`) restent
+    `rhai,fs`, `rhai,password`, `diag`) restent
     en plus.
 
 Must not:
@@ -336,6 +336,8 @@ Tasks:
     le lockstep de la batterie. Jumelle de ./.github/workflows/workflows.sdd.
   [x] Faire entrer dans le lockstep la mesure « `rhai` absent des graphes sans script » (relevé en revue de
     #85). Jumelle de ./vyvil-core.sdd et de ./.github/workflows/workflows.sdd, cochée dans le même commit.
+  [x] Retirer de la batterie les portes `feeds`, `prometheus`, `loki` et leurs variantes `,rhai`, et de
+    la boucle `cargo tree` les features retirées. Jumelle de ./vyvil-core.sdd.
 
 Done when:
   `cargo clippy --all-targets -- -D warnings` et `cargo clippy --all-features --all-targets

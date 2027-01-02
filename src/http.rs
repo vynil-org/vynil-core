@@ -29,6 +29,56 @@ use tracing::{debug, warn};
 /// will come from a real need).
 const DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(5);
 
+/// Marker rendered in place of a URL that cannot be parsed, or that carries no host
+/// (issue #93, `http.sdd`).
+const UNPARSEABLE_URL: &str = "<unparseable url>";
+
+/// The single URL expurgation of the module (issue #93, `http.sdd`): keeps scheme, host,
+/// port and path of `raw`, drops query, fragment and userinfo. A URL that cannot be
+/// parsed, or that carries no host, is replaced by [`UNPARSEABLE_URL`]. Every log the
+/// module emits and every error message it builds carries its URL through this function;
+/// the request sent itself is untouched.
+#[must_use]
+pub(crate) fn expurgated_url(raw: &str) -> String {
+    let Ok(parsed) = reqwest::Url::parse(raw) else {
+        return UNPARSEABLE_URL.to_string();
+    };
+    if parsed.host_str().is_none() {
+        return UNPARSEABLE_URL.to_string();
+    }
+    let mut cleaned = parsed;
+    cleaned.set_query(None);
+    cleaned.set_fragment(None);
+    // `set_username("")` drops the userinfo AND the `@` (url crate), `set_password(None)`
+    // the password — the same pair reqwest itself uses to extract an authority.
+    let _ = cleaned.set_password(None);
+    let _ = cleaned.set_username("");
+    cleaned.to_string()
+}
+
+/// Expurgates the URL carried by a `reqwest::Error` in place (issue #93, `http.sdd`):
+/// the failed host stays readable, its query, fragment and userinfo never are. A URL
+/// without a host cannot carry the marker in a `Url` field, so it is dropped — the only
+/// act faithful to « ne jamais écrire une URL complète ».
+fn redacted(mut e: reqwest::Error) -> reqwest::Error {
+    if e.url().is_some_and(|u| u.host_str().is_none()) {
+        return e.without_url();
+    }
+    if let Some(url) = e.url_mut() {
+        let cleaned = expurgated_url(url.as_str());
+        if let Ok(parsed) = reqwest::Url::parse(&cleaned) {
+            *url = parsed;
+        }
+    }
+    e
+}
+
+/// Wraps a `reqwest::Error` in [`Error::ReqwestError`] after its URL expurgation
+/// (issue #93, `http.sdd`). Every `reqwest::Error` this module wraps goes through here.
+fn reqwest_err(e: reqwest::Error) -> Error {
+    Error::ReqwestError(redacted(e))
+}
+
 /// Read verb accepted by [`RestClient::obj_read`].
 #[derive(Serialize, Deserialize, Eq, PartialEq, Clone, Debug, JsonSchema, Default)]
 pub enum ReadMethod {
@@ -202,6 +252,9 @@ impl RestClient {
     /// verb — before being wrapped in [`Error::ReqwestError`] by the `http_*` callers.
     fn get_client(&mut self) -> std::result::Result<Client, reqwest::Error> {
         let log_build_err = |e: reqwest::Error| {
+            // Issue #93 : l'URL est expurgée avant d'être loggée. Les erreurs de
+            // construction n'en portent aucune — le geste couvre le « tout log » du Must.
+            let e = redacted(e);
             warn!("CLIENT: {e:?}");
             e
         };
@@ -269,13 +322,16 @@ impl RestClient {
     /// Returns [`Error::ReqwestError`] if the client cannot be built (PEM/TLS issues) or the
     /// request fails; builder errors are also logged at warn level.
     pub async fn http_get_async(&mut self, path: &str) -> crate::Result<Response> {
-        debug!("http_get '{}' ", format!("{}/{}", self.baseurl, path));
-        let client = self.get_client().map_err(Error::ReqwestError)?;
+        debug!(
+            "http_get '{}' ",
+            expurgated_url(&format!("{}/{}", self.baseurl, path))
+        );
+        let client = self.get_client().map_err(reqwest_err)?;
         let mut req = client.get(format!("{}/{}", self.baseurl, path));
         for (key, val) in self.headers.clone() {
             req = req.header(key, val);
         }
-        req.send().await.map_err(Error::ReqwestError)
+        req.send().await.map_err(reqwest_err)
     }
 
     /// GETs `path` and returns the response body as text.
@@ -331,7 +387,7 @@ impl RestClient {
                         .collect::<Vec<(String, String)>>();
                     let text = match result.text().await {
                         Ok(t) => t,
-                        Err(e) => return Err(format!("Error reading response body: {e}").into()),
+                        Err(e) => return Err(format!("Error reading response body: {}", redacted(e)).into()),
                     };
                     ret.insert(
                         "json".to_string().into(),
@@ -355,17 +411,19 @@ impl RestClient {
     /// request fails; builder errors are also logged at warn level. Returns [`Error::Other`] on a
     /// `current_thread` runtime (see `crate::rt::block_on`).
     pub fn http_head(&mut self, path: &str) -> crate::Result<Response> {
-        debug!("http_head '{}' ", format!("{}/{}", self.baseurl, path));
+        debug!(
+            "http_head '{}' ",
+            expurgated_url(&format!("{}/{}", self.baseurl, path))
+        );
         match self.get_client() {
             Ok(client) => {
                 let mut req = client.head(format!("{}/{}", self.baseurl, path));
                 for (key, val) in self.headers.clone() {
                     req = req.header(key, val);
                 }
-                crate::rt::block_on(async move { req.send().await })
-                    .and_then(|r| r.map_err(Error::ReqwestError))
+                crate::rt::block_on(async move { req.send().await }).and_then(|r| r.map_err(reqwest_err))
             }
-            Err(e) => Err(Error::ReqwestError(e)),
+            Err(e) => Err(reqwest_err(e)),
         }
     }
 
@@ -443,7 +501,10 @@ impl RestClient {
     /// Returns [`Error::ReqwestError`] if the client cannot be built (PEM/TLS issues) or the
     /// request fails; builder errors are also logged at warn level.
     pub fn http_patch(&mut self, path: &str, body: &str) -> crate::Result<Response> {
-        debug!("http_patch '{}' ", format!("{}/{}", self.baseurl, path));
+        debug!(
+            "http_patch '{}' ",
+            expurgated_url(&format!("{}/{}", self.baseurl, path))
+        );
         match self.get_client() {
             Ok(client) => {
                 let mut req = client
@@ -452,10 +513,9 @@ impl RestClient {
                 for (key, val) in self.headers.clone() {
                     req = req.header(key, val);
                 }
-                crate::rt::block_on(async move { req.send().await })
-                    .and_then(|r| r.map_err(Error::ReqwestError))
+                crate::rt::block_on(async move { req.send().await }).and_then(|r| r.map_err(reqwest_err))
             }
-            Err(e) => Err(Error::ReqwestError(e)),
+            Err(e) => Err(reqwest_err(e)),
         }
     }
 
@@ -470,7 +530,7 @@ impl RestClient {
         if !response.status().is_success() {
             let status = response.status();
             let text = crate::rt::block_on(async move { response.text().await })
-                .and_then(|r| r.map_err(Error::ReqwestError))?;
+                .and_then(|r| r.map_err(reqwest_err))?;
             return Err(Error::MethodFailed(
                 "Patch".to_string(),
                 status.as_u16(),
@@ -481,8 +541,8 @@ impl RestClient {
                 ),
             ));
         }
-        let text = crate::rt::block_on(async move { response.text().await })
-            .and_then(|r| r.map_err(Error::ReqwestError))?;
+        let text =
+            crate::rt::block_on(async move { response.text().await }).and_then(|r| r.map_err(reqwest_err))?;
         Ok(text)
     }
 
@@ -538,7 +598,7 @@ impl RestClient {
                         .collect::<Vec<(String, String)>>();
                     let text = match result.text().await {
                         Ok(t) => t,
-                        Err(e) => return Err(format!("Error reading response body: {e}").into()),
+                        Err(e) => return Err(format!("Error reading response body: {}", redacted(e)).into()),
                     };
                     ret.insert(
                         "json".to_string().into(),
@@ -561,7 +621,10 @@ impl RestClient {
     /// Returns [`Error::ReqwestError`] if the client cannot be built (PEM/TLS issues) or the
     /// request fails; builder errors are also logged at warn level.
     pub fn http_put(&mut self, path: &str, body: &str) -> crate::Result<Response> {
-        debug!("http_put '{}' ", format!("{}/{}", self.baseurl, path));
+        debug!(
+            "http_put '{}' ",
+            expurgated_url(&format!("{}/{}", self.baseurl, path))
+        );
         match self.get_client() {
             Ok(client) => {
                 let mut req = client
@@ -570,10 +633,9 @@ impl RestClient {
                 for (key, val) in self.headers.clone() {
                     req = req.header(key, val);
                 }
-                crate::rt::block_on(async move { req.send().await })
-                    .and_then(|r| r.map_err(Error::ReqwestError))
+                crate::rt::block_on(async move { req.send().await }).and_then(|r| r.map_err(reqwest_err))
             }
-            Err(e) => Err(Error::ReqwestError(e)),
+            Err(e) => Err(reqwest_err(e)),
         }
     }
 
@@ -588,7 +650,7 @@ impl RestClient {
         if !response.status().is_success() {
             let status = response.status();
             let text = crate::rt::block_on(async move { response.text().await })
-                .and_then(|r| r.map_err(Error::ReqwestError))?;
+                .and_then(|r| r.map_err(reqwest_err))?;
             return Err(Error::MethodFailed(
                 "Put".to_string(),
                 status.as_u16(),
@@ -599,8 +661,8 @@ impl RestClient {
                 ),
             ));
         }
-        let text = crate::rt::block_on(async move { response.text().await })
-            .and_then(|r| r.map_err(Error::ReqwestError))?;
+        let text =
+            crate::rt::block_on(async move { response.text().await }).and_then(|r| r.map_err(reqwest_err))?;
         Ok(text)
     }
 
@@ -656,7 +718,7 @@ impl RestClient {
                         .collect::<Vec<(String, String)>>();
                     let text = match result.text().await {
                         Ok(t) => t,
-                        Err(e) => return Err(format!("Error reading response body: {e}").into()),
+                        Err(e) => return Err(format!("Error reading response body: {}", redacted(e)).into()),
                     };
                     ret.insert(
                         "json".to_string().into(),
@@ -679,7 +741,10 @@ impl RestClient {
     /// Returns [`Error::ReqwestError`] if the client cannot be built (PEM/TLS issues) or the
     /// request fails; builder errors are also logged at warn level.
     pub fn http_post(&mut self, path: &str, body: &str) -> crate::Result<Response> {
-        debug!("http_post '{}' ", format!("{}/{}", self.baseurl, path));
+        debug!(
+            "http_post '{}' ",
+            expurgated_url(&format!("{}/{}", self.baseurl, path))
+        );
         match self.get_client() {
             Ok(client) => {
                 let mut req = client
@@ -688,10 +753,9 @@ impl RestClient {
                 for (key, val) in self.headers.clone() {
                     req = req.header(key, val);
                 }
-                crate::rt::block_on(async move { req.send().await })
-                    .and_then(|r| r.map_err(Error::ReqwestError))
+                crate::rt::block_on(async move { req.send().await }).and_then(|r| r.map_err(reqwest_err))
             }
-            Err(e) => Err(Error::ReqwestError(e)),
+            Err(e) => Err(reqwest_err(e)),
         }
     }
 
@@ -706,7 +770,7 @@ impl RestClient {
         if !response.status().is_success() {
             let status = response.status();
             let text = crate::rt::block_on(async move { response.text().await })
-                .and_then(|r| r.map_err(Error::ReqwestError))?;
+                .and_then(|r| r.map_err(reqwest_err))?;
             return Err(Error::MethodFailed(
                 "Post".to_string(),
                 status.as_u16(),
@@ -717,8 +781,8 @@ impl RestClient {
                 ),
             ));
         }
-        let text = crate::rt::block_on(async move { response.text().await })
-            .and_then(|r| r.map_err(Error::ReqwestError))?;
+        let text =
+            crate::rt::block_on(async move { response.text().await }).and_then(|r| r.map_err(reqwest_err))?;
         Ok(text)
     }
 
@@ -774,7 +838,7 @@ impl RestClient {
                         .collect::<Vec<(String, String)>>();
                     let text = match result.text().await {
                         Ok(t) => t,
-                        Err(e) => return Err(format!("Error reading response body: {e}").into()),
+                        Err(e) => return Err(format!("Error reading response body: {}", redacted(e)).into()),
                     };
                     ret.insert(
                         "json".to_string().into(),
@@ -798,7 +862,10 @@ impl RestClient {
     /// Returns [`Error::ReqwestError`] if the client cannot be built (PEM/TLS issues) or the
     /// request fails; builder errors are also logged at warn level.
     pub fn http_post_form(&mut self, path: &str, params: &[(String, String)]) -> crate::Result<Response> {
-        debug!("http_post_form '{}' ", format!("{}/{}", self.baseurl, path));
+        debug!(
+            "http_post_form '{}' ",
+            expurgated_url(&format!("{}/{}", self.baseurl, path))
+        );
         match self.get_client() {
             Ok(client) => {
                 let mut req = client.post(format!("{}/{}", self.baseurl, path)).form(params);
@@ -807,10 +874,9 @@ impl RestClient {
                         req = req.header(key, val);
                     }
                 }
-                crate::rt::block_on(async move { req.send().await })
-                    .and_then(|r| r.map_err(Error::ReqwestError))
+                crate::rt::block_on(async move { req.send().await }).and_then(|r| r.map_err(reqwest_err))
             }
-            Err(e) => Err(Error::ReqwestError(e)),
+            Err(e) => Err(reqwest_err(e)),
         }
     }
 
@@ -855,7 +921,7 @@ impl RestClient {
                         .collect::<Vec<(String, String)>>();
                     let text = match result.text().await {
                         Ok(t) => t,
-                        Err(e) => return Err(format!("Error reading response body: {e}").into()),
+                        Err(e) => return Err(format!("Error reading response body: {}", redacted(e)).into()),
                     };
                     ret.insert(
                         "json".to_string().into(),
@@ -878,17 +944,19 @@ impl RestClient {
     /// Returns [`Error::ReqwestError`] if the client cannot be built (PEM/TLS issues) or the
     /// request fails; builder errors are also logged at warn level.
     pub fn http_delete(&mut self, path: &str) -> crate::Result<Response> {
-        debug!("http_delete '{}' ", format!("{}/{}", self.baseurl, path));
+        debug!(
+            "http_delete '{}' ",
+            expurgated_url(&format!("{}/{}", self.baseurl, path))
+        );
         match self.get_client() {
             Ok(client) => {
                 let mut req = client.delete(format!("{}/{}", self.baseurl, path));
                 for (key, val) in self.headers.clone() {
                     req = req.header(key, val);
                 }
-                crate::rt::block_on(async move { req.send().await })
-                    .and_then(|r| r.map_err(Error::ReqwestError))
+                crate::rt::block_on(async move { req.send().await }).and_then(|r| r.map_err(reqwest_err))
             }
-            Err(e) => Err(Error::ReqwestError(e)),
+            Err(e) => Err(reqwest_err(e)),
         }
     }
 
@@ -904,7 +972,7 @@ impl RestClient {
         if !response.status().is_success() && response.status() != reqwest::StatusCode::NOT_FOUND {
             let status = response.status();
             let text = crate::rt::block_on(async move { response.text().await })
-                .and_then(|r| r.map_err(Error::ReqwestError))?;
+                .and_then(|r| r.map_err(reqwest_err))?;
             return Err(Error::MethodFailed(
                 "Delete".to_string(),
                 status.as_u16(),
@@ -915,8 +983,8 @@ impl RestClient {
                 ),
             ));
         }
-        let text = crate::rt::block_on(async move { response.text().await })
-            .and_then(|r| r.map_err(Error::ReqwestError))?;
+        let text =
+            crate::rt::block_on(async move { response.text().await }).and_then(|r| r.map_err(reqwest_err))?;
         Ok(text)
     }
 
@@ -964,7 +1032,7 @@ impl RestClient {
                         .collect::<Vec<(String, String)>>();
                     let text = match result.text().await {
                         Ok(t) => t,
-                        Err(e) => return Err(format!("Error reading response body: {e}").into()),
+                        Err(e) => return Err(format!("Error reading response body: {}", redacted(e)).into()),
                     };
                     ret.insert(
                         "json".to_string().into(),
@@ -1076,7 +1144,7 @@ impl RestClient {
     pub fn http_delete_with_body(&mut self, path: &str, body: &str) -> crate::Result<Response> {
         debug!(
             "http_delete_with_body '{}' ",
-            format!("{}/{}", self.baseurl, path)
+            expurgated_url(&format!("{}/{}", self.baseurl, path))
         );
         match self.get_client() {
             Ok(client) => {
@@ -1086,10 +1154,9 @@ impl RestClient {
                 for (key, val) in self.headers.clone() {
                     req = req.header(key, val);
                 }
-                crate::rt::block_on(async move { req.send().await })
-                    .and_then(|r| r.map_err(Error::ReqwestError))
+                crate::rt::block_on(async move { req.send().await }).and_then(|r| r.map_err(reqwest_err))
             }
-            Err(e) => Err(Error::ReqwestError(e)),
+            Err(e) => Err(reqwest_err(e)),
         }
     }
 
@@ -1104,7 +1171,7 @@ impl RestClient {
         if !response.status().is_success() && response.status() != reqwest::StatusCode::NOT_FOUND {
             let status = response.status();
             let text = crate::rt::block_on(async move { response.text().await })
-                .and_then(|r| r.map_err(Error::ReqwestError))?;
+                .and_then(|r| r.map_err(reqwest_err))?;
             return Err(Error::MethodFailed(
                 "Delete".to_string(),
                 status.as_u16(),
@@ -1115,8 +1182,8 @@ impl RestClient {
                 ),
             ));
         }
-        let text = crate::rt::block_on(async move { response.text().await })
-            .and_then(|r| r.map_err(Error::ReqwestError))?;
+        let text =
+            crate::rt::block_on(async move { response.text().await }).and_then(|r| r.map_err(reqwest_err))?;
         Ok(text)
     }
 
@@ -1174,7 +1241,7 @@ impl RestClient {
                         .collect::<Vec<(String, String)>>();
                     let text = match result.text().await {
                         Ok(t) => t,
-                        Err(e) => return Err(format!("Error reading response body: {e}").into()),
+                        Err(e) => return Err(format!("Error reading response body: {}", redacted(e)).into()),
                     };
                     ret.insert(
                         "json".to_string().into(),
@@ -1220,8 +1287,8 @@ impl RestClient {
 fn get_response_text(response: Response) -> crate::Result<String> {
     if !response.status().is_success() {
         let status = response.status();
-        let text = crate::rt::block_on(async move { response.text().await })
-            .and_then(|r| r.map_err(Error::ReqwestError))?;
+        let text =
+            crate::rt::block_on(async move { response.text().await }).and_then(|r| r.map_err(reqwest_err))?;
         return Err(Error::MethodFailed(
             "Get".to_string(),
             status.as_u16(),
@@ -1232,7 +1299,7 @@ fn get_response_text(response: Response) -> crate::Result<String> {
             ),
         ));
     }
-    crate::rt::block_on(async move { response.text().await }).and_then(|r| r.map_err(Error::ReqwestError))
+    crate::rt::block_on(async move { response.text().await }).and_then(|r| r.map_err(reqwest_err))
 }
 
 /// Case-insensitive lookup of a single response header by name. `headers` is the opaque
@@ -1345,16 +1412,16 @@ pub fn http_get_yaml(url: String, auth_type: String, credential: String) -> Rhai
             .default_headers(headers)
             .timeout(DEFAULT_TIMEOUT)
             .build()
-            .map_err(|e| Error::Other(e.to_string()))?;
-        let response = client.get(&url).send().await.map_err(Error::ReqwestError)?;
+            .map_err(|e| Error::Other(redacted(e).to_string()))?;
+        let response = client.get(&url).send().await.map_err(reqwest_err)?;
         if !response.status().is_success() {
             return Err(Error::Other(format!(
                 "HTTP-GET-YAML-001: HTTP {} for {}",
                 response.status(),
-                url
+                expurgated_url(&url)
             )));
         }
-        let body = response.text().await.map_err(Error::ReqwestError)?;
+        let body = response.text().await.map_err(reqwest_err)?;
         let value: serde_yaml::Value =
             serde_yaml::from_str(&body).map_err(|e| Error::YamlError(e.to_string()))?;
         let json = serde_json::to_string(&value).map_err(Error::SerializationError)?;
@@ -3335,6 +3402,158 @@ A0zCL3skArjVYr5LPVfE+c95+9LM7MYw/YorcueAuaBFiorX0F6kiX6A3Z+QD9kG
         assert_eq!(
             joined, "map|1|two",
             "`type_of` rend map, `r.json.a` et le sous-objet s'indexent nativement : {joined:?}"
+        );
+    }
+
+    // ── Scenario « ni les logs ni les erreurs ne portent la query » (issue #93) ──
+
+    // Must « Ne jamais écrire une URL complète » : les `debug!` des huit verbes, sous
+    // capture, portent `<hôte>/x` et AUCUN ne contient `secret` (query du path),
+    // `motdepasse` (userinfo de la baseurl) ni `frag` (fragment du path). La requête
+    // envoyée, elle, est inchangée : le port fermé ne rend qu'une erreur de transport.
+    #[test]
+    fn no_verb_log_carries_the_query_userinfo_or_fragment() {
+        crate::set_client_name(|| "vynil-core-tests".to_string());
+        let ((), events) = crate::test_capture::capture_events(|| {
+            let mut client = RestClient::new("http://user:motdepasse@127.0.0.1:1");
+            let _ = client.http_get("x?token=secret#frag");
+            let _ = client.http_head("x?token=secret#frag");
+            let _ = client.http_patch("x?token=secret#frag", "b");
+            let _ = client.http_put("x?token=secret#frag", "b");
+            let _ = client.http_post("x?token=secret#frag", "b");
+            let _ = client.http_post_form("x?token=secret#frag", &[]);
+            let _ = client.http_delete("x?token=secret#frag");
+            let _ = client.http_delete_with_body("x?token=secret#frag", "b");
+        });
+        let msgs = crate::test_capture::messages(&events);
+        // Un `debug!` par verbe portant l'URL expurgée. Les évènements propres à
+        // reqwest/hyper (pool de connexions) sont HORS CONTRAT (http.sdd) : on ne leur
+        // demande qu'une chose, la fuite zéro vérifiée sur TOUS les évènements ci-dessous.
+        for label in [
+            "http_get",
+            "http_head",
+            "http_patch",
+            "http_put",
+            "http_post",
+            "http_post_form",
+            "http_delete",
+            "http_delete_with_body",
+        ] {
+            assert!(
+                msgs.iter()
+                    .any(|m| m.contains(&format!("{label} 'http://127.0.0.1:1/x'"))),
+                "le debug! de {label} doit porter <hôte>/x expurgé : {msgs:?}"
+            );
+        }
+        for m in &msgs {
+            assert!(
+                !m.contains("secret") && !m.contains("motdepasse") && !m.contains("frag"),
+                "aucun évènement ne porte la query, l'userinfo ni le fragment : {m}"
+            );
+        }
+    }
+
+    // Scenario : « When la connexion est refusée … Then le message de l'erreur porte l'hôte
+    // et le chemin, et ni `secret` ni `motdepasse` » — l'URL du `reqwest::Error` est
+    // expurgée EN PLACE (`url_mut`) avant enveloppe : l'hôte qui a échoué reste lisible.
+    #[test]
+    fn connection_refused_error_keeps_host_and_path_but_not_the_query() {
+        crate::set_client_name(|| "vynil-core-tests".to_string());
+        let mut client = RestClient::new("http://user:motdepasse@127.0.0.1:1");
+        let err = client
+            .body_get("x?token=secret#frag")
+            .expect_err("port 1 refuse la connexion");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("127.0.0.1:1/x"),
+            "l'hôte et le chemin restent lisibles : {msg}"
+        );
+        assert!(
+            !msg.contains("secret") && !msg.contains("motdepasse") && !msg.contains("frag"),
+            "ni query, ni userinfo, ni fragment dans le message : {msg}"
+        );
+    }
+
+    // Scenario : « When … http_get_yaml reçoit un 404 Then le message de l'erreur porte
+    // l'hôte et le chemin, et ni `secret` ni `motdepasse` » — `HTTP-GET-YAML-001` porte
+    // l'URL expurgée (schéma, hôte, port, chemin).
+    #[cfg(feature = "rhai")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn http_get_yaml_404_message_expurgates_the_url() {
+        crate::set_client_name(|| "vynil-core-tests".to_string());
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/missing.yaml"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let err = http_get_yaml(
+            // `server.uri()` porte déjà le schéma : on l'installe dans l'autorité, pas après.
+            format!(
+                "http://user:motdepasse@{}/missing.yaml?token=secret#frag",
+                server.uri().trim_start_matches("http://")
+            ),
+            String::new(),
+            String::new(),
+        )
+        .expect_err("un 404 doit échouer");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&format!(
+                "HTTP-GET-YAML-001: HTTP 404 Not Found for {}/missing.yaml",
+                server.uri()
+            )),
+            "l'hôte et le chemin portent le message expurgé : {msg}"
+        );
+        assert!(
+            !msg.contains("secret") && !msg.contains("motdepasse") && !msg.contains("frag"),
+            "ni query, ni userinfo, ni fragment : {msg}"
+        );
+    }
+
+    // Scenario : « Given une baseurl qui ne s'analyse pas Then le log porte
+    // `<unparseable url>` » — et ne porte rien d'autre de l'URL (ni query).
+    #[test]
+    fn unparseable_baseurl_logs_the_unparseable_marker() {
+        crate::set_client_name(|| "vynil-core-tests".to_string());
+        let ((), events) = crate::test_capture::capture_events(|| {
+            let mut client = RestClient::new("pas une url !!");
+            let _ = client.http_get("x?token=secret#frag");
+        });
+        let msgs = crate::test_capture::messages(&events);
+        assert!(
+            msgs.iter().any(|m| m.contains("<unparseable url>")),
+            "le log porte le marqueur `<unparseable url>` : {msgs:?}"
+        );
+        assert!(
+            !msgs.iter().any(|m| m.contains("secret")),
+            "aucune fuite de query dans les logs : {msgs:?}"
+        );
+    }
+
+    // Scenario : « Given la baseurl sans hôte `localhost:9` et le path `x?token=secret`
+    // Then ni le log ni le message de l'erreur ne contiennent `secret` » — une URL sans
+    // hôte ne peut porter aucun marqueur dans un champ `Url` : elle est remplacée par
+    // `<unparseable url>` dans les textes (log), et l'`reqwest::Error` né sans URL
+    // (builder error « relative URL without a base ») est enveloppée tel quel.
+    #[test]
+    fn hostless_baseurl_leaks_no_query_in_logs_or_errors() {
+        crate::set_client_name(|| "vynil-core-tests".to_string());
+        let mut client = RestClient::new("localhost:9");
+        let ((), events) = crate::test_capture::capture_events(|| {
+            let _ = client.http_get("x?token=secret");
+        });
+        let msgs = crate::test_capture::messages(&events);
+        assert!(
+            !msgs.iter().any(|m| m.contains("secret")),
+            "aucune fuite de query dans les logs : {msgs:?}"
+        );
+        let err = client
+            .http_get("x?token=secret")
+            .expect_err("une baseurl sans hôte ne peut pas se connecter");
+        assert!(
+            !err.to_string().contains("secret"),
+            "ni le message de l'erreur ne porte la query : {err}"
         );
     }
 

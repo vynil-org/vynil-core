@@ -1,13 +1,15 @@
 //! Async → sync bridge, shared by the network-facing modules (`http`, `oci`, `s3`, `k8s`),
 //! which expose synchronous functions to Rhai scripts while every network call underneath
-//! is `tokio`-async, and public (feature `rt`) for consumers doing the same. One bridge, one
-//! strategy table (see [`crate::rt::block_on`]), no panic escaping towards the host. The module knows
-//! nothing of Rhai: callers convert the error themselves.
+//! is `tokio`-async, and public (feature `rt`) for consumers doing the same. Two faces of
+//! one strategy table: [`crate::rt::block_on`], the single-use bridge, and
+//! [`crate::rt::Bridge`], the reusable one that keeps its runtime for the whole exchange.
+//! No panic escapes towards the host. The module knows nothing of Rhai: callers convert the
+//! error themselves.
 
 use std::future::Future;
 
 use tokio::{
-    runtime::{Builder, Handle, RuntimeFlavor},
+    runtime::{Builder, Handle, Runtime, RuntimeFlavor},
     task::block_in_place,
 };
 
@@ -19,6 +21,10 @@ use crate::{Error, Result, cancel};
 /// This is the bridge for native functions called from a synchronous Rhai script (MCP or
 /// inference calls of a consumer, the `http`/`oci`/`s3`/`k8s` modules, …): the script
 /// cannot `.await`, so the async work runs here, to completion, on the calling thread.
+///
+/// This is the single-use bridge: a [`Bridge`] employed one time, with the one
+/// implementation of the strategies it carries. Keep a [`Bridge`] alive across the
+/// executions of an exchange instead, when they must share one runtime.
 ///
 /// # Strategy
 ///
@@ -71,28 +77,125 @@ use crate::{Error, Result, cancel};
 /// This function adds no panic of its own. A panic raised by `fut` propagates untouched, as
 /// does the panic of a token-aware call on a runtime without a time driver (see above).
 pub fn block_on<F: Future>(fut: F) -> Result<F::Output> {
-    // The thread's token, read once: cancelled at entry, nothing is polled —
-    // whichever strategy would have run.
-    let token = cancel::current();
-    if token.as_ref().is_some_and(cancel::CancelToken::is_cancelled) {
-        return Err(Error::Cancelled);
+    let mut bridge = Bridge::default();
+    bridge.block_on(fut)
+}
+
+/// Reusable async → sync bridge, local to one exchange (issues #92, #94): the protocol
+/// clients of a consumer (`miryad-connectors`) drive several calls of the same exchange
+/// through one value.
+///
+/// A `Bridge` is a [`block_on`] value kept alive across executions: every execution
+/// follows the **same strategies**, the **same cancellation token** and returns the
+/// **same errors** as [`block_on`] — but, without a current runtime on the calling
+/// thread, it builds its temporary `current_thread` runtime on the **first** execution
+/// and **keeps it** until the bridge is dropped, instead of dropping it on return.
+///
+/// Why: the connection and the timer of a `reqwest` exchange are tied to the runtime
+/// that issued the request; reading the body from a second runtime panics. [`block_on`]
+/// is this bridge employed a single time: one implementation of the strategies, this one.
+///
+/// # Strategy
+///
+/// Chosen per execution, in this order, from [`Handle::try_current`]:
+///
+/// - a **multi-thread** tokio runtime is running on this thread: the thread is blocked with
+///   [`block_in_place`] and the future is driven through the live [`Handle`] (the kept
+///   runtime stays idle for the exchange);
+/// - **no runtime** on this thread: the kept `current_thread` runtime drives the future,
+///   built with `enable_all` on the first execution and kept until the bridge is dropped;
+/// - a **`current_thread`** runtime is running: [`block_in_place`] would panic there, so
+///   the future is never polled and an error is returned instead.
+///
+/// # Cancellation
+///
+/// The thread's [`CancelToken`](crate::cancel::CancelToken), when [`cancel::scope`]
+/// installed one, is honoured on **every** execution, exactly as in [`block_on`]:
+/// cancelled at entry, the future is refused unpolled; cancelled while it runs, the
+/// future is abandoned (dropped) and the error is returned as soon as the cancellation
+/// wakes the waiting thread. The token is read from the thread at each execution, never
+/// taken as a parameter.
+///
+/// # Errors
+///
+/// The errors of [`block_on`], one per execution:
+///
+/// - [`Error::Cancelled`] when the token of the thread is cancelled, before or during
+///   the execution, whatever the strategy;
+/// - [`Error::Other`] `requires a multi-thread tokio runtime` when a `current_thread` runtime
+///   is running on the calling thread (the future is then not executed);
+/// - [`Error::Stdio`] when the kept runtime cannot be built (descriptor exhaustion, for
+///   example).
+///
+/// # Trait bounds
+///
+/// The future need not be [`Send`]: it is always driven on the calling thread.
+///
+/// # Panics
+///
+/// This type adds no panic of its own. A panic raised by a future propagates untouched.
+#[derive(Default)]
+pub struct Bridge {
+    runtime: Option<Runtime>,
+}
+
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        // Arrêt sans attendre : la `Drop` de `Runtime` panique dans un contexte
+        // async (Must « Détruire un Bridge sans paniquer, où que ce soit »).
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
     }
-    if let Ok(handle) = Handle::try_current() {
-        return match handle.runtime_flavor() {
-            RuntimeFlavor::MultiThread => block_in_place(|| handle.block_on(drive(fut, token))),
-            // `CurrentThread` (and any hypothetical future non-multi-thread flavor)
-            // cannot host `block_in_place`: refuse without touching the future.
-            RuntimeFlavor::CurrentThread | _ => {
-                Err(Error::Other("requires a multi-thread tokio runtime".to_string()))
-            }
+}
+
+impl Bridge {
+    /// A bridge with no runtime yet: the temporary runtime is built on the first
+    /// execution that needs one, and kept until the bridge is dropped.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Drive `fut` to completion on this bridge and return its output, with the
+    /// strategies, the cancellation token and the errors documented on [`Bridge`].
+    ///
+    /// # Errors
+    ///
+    /// The three errors of [`Bridge`], for this execution: [`Error::Cancelled`] when the
+    /// thread's token is cancelled, [`Error::Other`] `requires a multi-thread tokio
+    /// runtime` on a `current_thread` runtime, [`Error::Stdio`] when the kept runtime
+    /// cannot be built.
+    pub fn block_on<F: Future>(&mut self, fut: F) -> Result<F::Output> {
+        // The thread's token, read once per execution: cancelled at entry, nothing is
+        // polled — whichever strategy would have run.
+        let token = cancel::current();
+        if token.as_ref().is_some_and(cancel::CancelToken::is_cancelled) {
+            return Err(Error::Cancelled);
+        }
+        if let Ok(handle) = Handle::try_current() {
+            return match handle.runtime_flavor() {
+                RuntimeFlavor::MultiThread => block_in_place(|| handle.block_on(drive(fut, token))),
+                // `CurrentThread` (and any hypothetical future non-multi-thread flavor)
+                // cannot host `block_in_place`: refuse without touching the future.
+                RuntimeFlavor::CurrentThread | _ => {
+                    Err(Error::Other("requires a multi-thread tokio runtime".to_string()))
+                }
+            };
+        }
+        // No runtime on this thread: the kept `current_thread` runtime, built on the
+        // first execution, drives the future and survives until the bridge is dropped.
+        let runtime = match self.runtime.take() {
+            Some(runtime) => runtime,
+            None => Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(Error::Stdio)?,
         };
+        let out = runtime.block_on(drive(fut, token));
+        self.runtime = Some(runtime);
+        out
     }
-    // No runtime on this thread: one-off `current_thread` runtime, dropped on return.
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(Error::Stdio)?;
-    runtime.block_on(drive(fut, token))
 }
 
 /// Drive `fut`, racing it against the thread's cancellation token when there is one: a
@@ -113,7 +216,7 @@ async fn drive<F: Future>(fut: F, token: Option<cancel::CancelToken>) -> Result<
 
 #[cfg(test)]
 mod tests {
-    use super::block_on;
+    use super::{Bridge, block_on};
     use crate::{Error, cancel, cancel::CancelToken};
     use std::{
         cell::{Cell, RefCell},
@@ -366,6 +469,95 @@ mod tests {
         assert!(
             elapsed < std::time::Duration::from_millis(500),
             "retour en moins de 500 ms attendu, obtenu {elapsed:?}"
+        );
+    }
+
+    // ── Scenario « pont réutilisable, un seul runtime hors runtime » ──
+    // Le premier appel n'a pas de runtime courant : le pont construit son runtime
+    // et le GARDE. Le second appel doit encore pouvoir servir la tâche lancée par
+    // le premier (elle attend un signal que le second envoie) : avec un runtime
+    // jeté par appel, la tâche n'aboutirait jamais — panique ou attente infinie.
+    //
+    // Le `JoinHandle` est rendu dans une enveloppe : le lint `async_yields_async`
+    // interdit de rendre directement depuis un futur un type lui-même awaitable.
+    struct Task(tokio::task::JoinHandle<&'static str>);
+
+    #[test]
+    fn reusable_bridge_keeps_one_runtime_without_runtime() {
+        let mut bridge = Bridge::new();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let first = bridge.block_on(async move {
+            Task(tokio::spawn(async move {
+                rx.await.ok();
+                "tâche aboutie"
+            }))
+        });
+        let task = first.expect("le premier appel s'exécute hors runtime").0;
+        let second = bridge.block_on(async move {
+            tx.send(()).ok();
+            task.await.expect("la tâche aboutit sur le runtime gardé du pont")
+        });
+        assert_eq!(
+            second.expect("le second appel sert le même runtime"),
+            "tâche aboutie"
+        );
+    }
+
+    // ── Scenario « pont détruit dans un contexte async » ──
+    // Le pont a construit son runtime hors de tout runtime (premier appel en voie
+    // « aucun runtime »). Déplacé dans un futur d'un AUTRE runtime et détruit là :
+    // la `Drop` de `Runtime` panique dans un contexte async, d'où l'exigence de
+    // `shutdown_background` (Must « Détruire un Bridge sans paniquer »).
+    #[test]
+    fn bridge_dropped_in_async_context_does_not_panic() {
+        let mut bridge = Bridge::new();
+        let first = bridge.block_on(async { 42_i32 });
+        assert_eq!(
+            first.expect("le premier appel construit le runtime hors de tout runtime"),
+            42
+        );
+        let host = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .expect("runtime hôte du drop");
+        let dropped = Rc::new(Cell::new(false));
+        let dropped_in_fut = Rc::clone(&dropped);
+        host.block_on(async move {
+            {
+                // Le pont est détruit ici, dans le contexte async de l'autre runtime.
+                let _bridge = bridge;
+            }
+            dropped_in_fut.set(true);
+        });
+        assert!(
+            dropped.get(),
+            "le pont doit avoir été détruit dans le contexte async"
+        );
+    }
+
+    // ── Pont réutilisable : même jeton à chaque exécution (Must « pont
+    // réutilisable » : mêmes stratégies, même jeton, mêmes erreurs). Jeton déjà
+    // annulé à l'entrée : le futur n'est pas interrogé, `Error::Cancelled`. ──
+    #[test]
+    fn bridge_honours_the_cancel_token_on_every_run() {
+        let mut bridge = Bridge::new();
+        let token = CancelToken::new();
+        token.cancel();
+        let ran = Rc::new(Cell::new(false));
+        let ran_in_fut = Rc::clone(&ran);
+        let res = cancel::scope(&token, || {
+            bridge.block_on(async move {
+                ran_in_fut.set(true);
+                7_u8
+            })
+        });
+        match res {
+            Err(Error::Cancelled) => {}
+            other => panic!("Error::Cancelled attendu, rendu : {other:?}"),
+        }
+        assert!(
+            !ran.get(),
+            "le futur ne doit pas être interrogé quand le jeton est déjà annulé"
         );
     }
 

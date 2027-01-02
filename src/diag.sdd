@@ -4,7 +4,7 @@ Purpose:
   Contrat groupé de ./diag.rs et ./diag_mock.rs (règle source+mock d'un seul contrat,
     ./.specdd/bootstrap.project.md ; issue vynil-org/vynil-core#70) : client de LECTURE de l'API de
     diagnostic des instances vynil (apiserver agrégé `admin.vynil.solidite.fr/v1`, `GET` seul), sur le
-    patron de ./loki.sdd et ./prometheus.sdd : feature cargo, noyau Rust, module Rhai d'hôte, mock.
+    patron du module d'hôte : feature cargo, noyau Rust, module Rhai d'hôte, mock.
     Aujourd'hui ce client existe en deux copies (`vynil-mcp/src/vynil/diag.rs`,
     `kubectl-vynil/src/transport.rs::fetch_aggregation`) ; ce fichier les remplace.
   Principe de conception : L'HÔTE FOURNIT L'IDENTITÉ, LE SCRIPT INTERROGE. Ici c'est l'identité qui varie
@@ -13,8 +13,7 @@ Purpose:
     et n'a aucun repli : sans client explicite, il ne se construit pas. Il ne touche jamais à
     l'authentification : l'hôte garde toute la gestion native de kube (rotation du `token_file`, `exec`,
     OIDC avec refresh). Un utilitaire distinct, optionnel, ne sert que le cas « jeton d'un utilisateur ».
-  Aucun code partagé avec ./query_client.sdd : celui-ci repose sur `http` (reqwest) ; ici le transport est
-    le @kube::Client (requête brute `client.send` : l'API agrégée n'est pas une CRD, un @kube::Api typé n'a
+  Transport : le @kube::Client (requête brute `client.send` : l'API agrégée n'est pas une CRD, un @kube::Api typé n'a
     pas de sens). Même patron (plafond d'octets, lecture en flux, erreurs typées à codes stables,
     `truncated`), pas le même noyau. Le groupe inclut le double @crate::diag_mock.
 
@@ -23,9 +22,6 @@ Owns:
   ./diag_mock.rs
 
 References:
-  ./loki.sdd, ./prometheus.sdd — patron du module d'hôte (enregistré par l'hôte sous le nom de son choix,
-    aucun accès du script à la config), de `truncated` et du mock. AUCUN code partagé.
-  ./query_client.sdd — conventions d'erreurs à codes stables et de `Debug` masqué ; non réutilisé.
   ./k8s.sdd — la feature `k8s` fournit @kube ; ce module n'utilise PAS les providers globaux de
     ./k8s.rs (le client est celui que l'hôte passe).
   ./rt.sdd — @crate::rt::block_on : pont async → sync de la face Rhai.
@@ -151,7 +147,7 @@ Must:
     l'écrase (`headers.insert(AUTHORIZATION, ..)`), de sorte que l'identité de la base prévaudrait en
     silence sur celle de l'utilisateur.
   Exposer à la face script une fonction `get_item(kind, namespace, name, item)` par un module d'hôte et lui
-    seul (pas d'enregistreur global, motif de ./loki.sdd), rendant une map de même forme que
+    seul (pas d'enregistreur global), rendant une map de même forme que
     @crate::diag::DiagResponse : `{ body: string, content_type: string, redactions: map | (), truncated:
     bool, data: any | () }`, où `body` est le corps lu en UTF-8 avec remplacement (`from_utf8_lossy`), `data` la vue structurée convertie en valeur de script pour
     `Json` et `Yaml`,
@@ -178,7 +174,6 @@ Must not:
     clients, confiance du kube-apiserver envers l'issuer OIDC (prérequis d'infrastructure du déploiement).
   Câbler quoi que ce soit dans @crate::engine::Script::new_bare : un module d'hôte est enregistré par
     l'hôte, sous le nom qu'il choisit.
-  Partager du code avec ./query_client.rs, ./loki.rs ou ./prometheus.rs.
 
 Depends on:
   Le crate @kube (dépendance optionnelle activée par `diag`, qui n'active PAS la feature `k8s`) ; aucun
@@ -194,7 +189,7 @@ Depends on:
 
 Exposes:
   @crate::diag::DiagConfig — `Clone`, `Debug` ; `max_bytes: usize` (défaut 1 MiB), `timeout: Duration`
-    (défaut 30 s, aligné sur @crate::query_client::QueryClientConfig), `keep: Keep` (défaut `End`) ;
+    (défaut 30 s), `keep: Keep` (défaut `End`) ;
     `Default`.
   @crate::diag::Keep — `End` / `Start`, `Debug`/`Clone`/`Copy`/`PartialEq`.
   @crate::diag::DiagClient — `Clone`, `Debug` écrit à la main, sans jeton ; `new(client, config) -> Self`

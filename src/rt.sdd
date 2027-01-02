@@ -4,7 +4,8 @@ Purpose:
   Fournir aux modules réseau synchrones-côté-script (`http`, `oci`, `s3`, `k8s`) et, depuis
     l'issue vynil-org/vynil-core#23, aux consommateurs de la crate qui appellent de l'async depuis
     un script Rhai synchrone (fonctions natives MCP ou d'inférence de `lymaille`), un unique pont
-    async → sync, `vynil_core::rt::block_on` (PUBLIC, derrière la feature `rt`), qui exécute un futur depuis un appel de script Rhai
+    async → sync (PUBLIC, derrière la feature `rt`) à deux faces, `vynil_core::rt::block_on` à
+    usage unique et `vynil_core::rt::Bridge` réutilisable le temps d'un échange, qui exécute un futur depuis un appel de script Rhai
     (synchrone) sans jamais paniquer l'hôte : sur un runtime @tokio multi-thread il bloque le
     thread courant par @tokio::task::block_in_place, sans runtime il en crée un temporaire, et
     sur un runtime `current_thread` — où `block_in_place` panique — il rend une erreur
@@ -47,6 +48,18 @@ Must:
     @variant-Error::Other `requires a multi-thread tokio runtime` sur `current_thread`,
     @variant-Error::Stdio quand le runtime temporaire ne se construit pas (épuisement de
     descripteurs, par exemple).
+  Offrir un pont RÉUTILISABLE et PUBLIC, `vynil_core::rt::Bridge` sous la feature `rt` (issues
+    vynil-org/vynil-core#92 et #94 ; ses utilisateurs sont hors de la crate, les clients de
+    protocole de `miryad-connectors`) : `Bridge::new()` (et `Default`) puis
+    `block_on(&mut self, fut)`, de même signature de sortie que @crate::rt::block_on. Une valeur
+    locale à un échange, dont chaque exécution suit les
+    mêmes stratégies, le même jeton d'annulation et les mêmes erreurs que @crate::rt::block_on, mais
+    qui, sans runtime courant, construit son runtime temporaire à la première exécution et le GARDE
+    jusqu'à sa destruction. Raison : la connexion et le minuteur d'un échange @reqwest sont liés au
+    runtime qui a émis la requête ; lire le corps depuis un second runtime panique. `block_on` est
+    ce pont employé une seule fois : une seule implémentation des stratégies.
+  Détruire un @crate::rt::Bridge sans paniquer, où que ce soit, y compris depuis un contexte
+    async : le runtime gardé est arrêté sans attendre (@tokio::runtime::Runtime::shutdown_background).
   Ne jamais paniquer : aucun `unwrap`/`expect`, aucun appel à @tokio::runtime::Handle::current,
     aucun `block_in_place` hors du seul bras multi-thread.
   Ne pas exiger que le futur soit `Send` : il est exécuté sur le thread appelant.
@@ -67,9 +80,10 @@ Must:
 
 Must not:
   Créer un runtime global, un thread dédié, un pool ou un cache de runtime : le runtime
-    temporaire ne survit pas à l'appel.
-  Exposer une variante async ou une autre fonction que `block_on` : la face publique est cette
-    seule fonction synchrone. Le module ne connaît ni @rhai ni @crate::RhaiRes — les appelants
+    temporaire ne survit pas à l'appel de la fonction publique qui l'a ouvert (un `block_on`, ou le
+    pont réutilisable tenu le temps d'un échange).
+  Exposer une variante async, ou d'autre face publique que `block_on` et `Bridge`, tous deux
+    synchrones. Le module ne connaît ni @rhai ni @crate::RhaiRes — les appelants
     convertissent l'erreur par @crate::rhai_err — et ne dépend pas de la porte `rhai`.
   Retenter, temporiser ou journaliser : une erreur remonte telle quelle.
   Annuler de lui-même ou lire un jeton autre que celui du fil appelant : l'arrêt est la décision
@@ -87,6 +101,8 @@ Exposes:
   `vynil_core::rt::block_on` — `pub fn block_on<F: Future>(fut: F) -> @crate::Result<F::Output>`
     sous la feature `rt` (signature inchangée par rapport au `pub(crate)` d'avant ; le jeton est lu
     du fil, pas passé).
+  `vynil_core::rt::Bridge` — `pub struct`, `Default`, `pub fn new() -> Bridge`,
+    `pub fn block_on<F: Future>(&mut self, fut: F) -> @crate::Result<F::Output>`, même feature.
 
 Accepts:
   Tout futur, `Send` ou non, à sortie quelconque ; appel depuis un thread de runtime
@@ -159,6 +175,22 @@ Tasks:
     ../docs/rhai_helpers.md (tâche de ../docs.sdd) retirent l'exigence de `enable_all()`. À cocher dans le
     même commit que les tâches jumelles de ./cancel.sdd et ./engine.sdd. À la clôture : reprendre
     `Purpose`, `Depends on` (plus de `tokio::time`) et `Raises` à l'état produit.
+
+  [x] Ajouter @crate::rt::Bridge, public, et faire de `block_on` son emploi unique (issues
+    vynil-org/vynil-core#92, #94), tests d'abord, dont un depuis ../tests/rt_block_on_public.rs.
+    Signature de `block_on` inchangée. Rustdoc publique sur `Bridge` (dont `# Errors`). À la
+    clôture : reprendre `Purpose`, `Exposes` et `Must` « seule fonction ».
+
+Scenario: pont réutilisable, un seul runtime hors runtime
+  Given un `#[test]` hors de tout runtime, et un @crate::rt::Bridge
+  When un premier futur lance une tâche par @tokio::spawn qui attend un signal, puis un second futur
+    envoie ce signal et attend la tâche
+  Then la tâche aboutit : le runtime du premier appel sert encore le second, sans panique
+
+Scenario: pont détruit dans un contexte async
+  Given un @crate::rt::Bridge qui a construit son runtime hors de tout runtime
+  When il est déplacé dans un futur d'un autre runtime et détruit là
+  Then aucune panique
 
 Scenario: multi-thread, le futur s'exécute
   Given un `#[tokio::test(flavor = "multi_thread")]`
